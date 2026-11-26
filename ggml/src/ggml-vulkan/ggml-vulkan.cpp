@@ -5415,6 +5415,27 @@ vk_device ggml_vk_get_device(size_t idx) {
         device_create_info.setPNext(&device_features2);
         device->device = device->physical_device.createDevice(device_create_info);
 
+        // The feature bit does not prove the Android loader exposed the device entry point.
+        // Resolve these optional commands per device: replacing the global Hpp dispatcher with
+        // one device's dispatch table would be unsafe with multiple physical devices.
+        if (device->buffer_device_address) {
+            device->pfn_vkGetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)
+                vkGetDeviceProcAddr(device->device, "vkGetBufferDeviceAddress");
+            if (!device->pfn_vkGetBufferDeviceAddress) {
+                GGML_LOG_WARN("ggml_vulkan: %s: buffer address entry point missing, disabling BDA paths\n", device->name.c_str());
+                device->buffer_device_address = false;
+                device->coopmat2 = false;
+            }
+        }
+        if (device->external_memory_host) {
+            device->pfn_vkGetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)
+                vkGetDeviceProcAddr(device->device, "vkGetMemoryHostPointerPropertiesEXT");
+            if (!device->pfn_vkGetMemoryHostPointerPropertiesEXT) {
+                GGML_LOG_WARN("ggml_vulkan: %s: host import entry point missing, using staging\n", device->name.c_str());
+                device->external_memory_host = false;
+            }
+        }
+
         if (device->device_fault) {
             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
                 vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");

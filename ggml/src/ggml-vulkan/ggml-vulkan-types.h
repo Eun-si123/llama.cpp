@@ -759,6 +759,8 @@ struct vk_device_struct {
     bool multi_add;
     bool shader_int64;
     bool buffer_device_address;
+    PFN_vkGetBufferDeviceAddress pfn_vkGetBufferDeviceAddress {};
+    PFN_vkGetMemoryHostPointerPropertiesEXT pfn_vkGetMemoryHostPointerPropertiesEXT {};
     bool vulkan_memory_model;
     bool shader_clock;
 

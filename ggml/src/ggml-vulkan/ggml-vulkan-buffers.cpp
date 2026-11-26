@@ -57,6 +57,10 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         throw vk::OutOfDeviceMemoryError("Requested buffer size exceeds device buffer size limit");
     }
 
+    if (import_ptr && !device->pfn_vkGetMemoryHostPointerPropertiesEXT) {
+        return {};
+    }
+
     vk_buffer buf = std::make_shared<vk_buffer_struct>();
 
     if (size == 0) {
@@ -101,11 +105,12 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
     }
 
     if (import_ptr) {
-        vk::MemoryHostPointerPropertiesEXT host_pointer_props;
-        try {
-            host_pointer_props = device->device.getMemoryHostPointerPropertiesEXT(vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, import_ptr);
-        } catch (vk::SystemError& e) {
-            GGML_LOG_WARN("ggml_vulkan: Failed getMemoryHostPointerPropertiesEXT (%s)\n", e.what());
+        VkMemoryHostPointerPropertiesEXT host_pointer_props {};
+        host_pointer_props.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+        const VkResult result = device->pfn_vkGetMemoryHostPointerPropertiesEXT(
+            device->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, import_ptr, &host_pointer_props);
+        if (result != VK_SUCCESS) {
+            GGML_LOG_WARN("ggml_vulkan: Failed getMemoryHostPointerPropertiesEXT (%d)\n", (int) result);
             device->device.destroyBuffer(buf->buffer);
             return {};
         }
@@ -198,8 +203,10 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
     buf->size = size;
 
     if (device->buffer_device_address) {
-        const vk::BufferDeviceAddressInfo addressInfo(buf->buffer);
-        buf->bda_addr = device->device.getBufferAddress(addressInfo);
+        VkBufferDeviceAddressInfo addressInfo {};
+        addressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        addressInfo.buffer = buf->buffer;
+        buf->bda_addr = device->pfn_vkGetBufferDeviceAddress(device->device, &addressInfo);
     }
 
     device->memory_logger->log_allocation(buf, size);
@@ -370,7 +377,10 @@ void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf,
         if (!vk_instance.multi_device || !vk_instance.device_host_buffer_import[device->idx] || (vk_instance.host_import_failed & bit)) {
             return;
         }
-        GGML_ASSERT(device->external_memory_host);
+        if (!device->external_memory_host) {
+            vk_instance.host_import_failed |= bit;
+            return;
+        }
         // const only propagates from the const context; the pointee is mutable
         entry.views[device->idx] = ggml_vk_buffer_from_host_ptr(const_cast<vk_device&>(device), entry.base, entry.size);
         if (entry.views[device->idx] == nullptr) {
