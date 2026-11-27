@@ -2292,7 +2292,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
 
             if (vk_pipeline_check_tasks && !requested && !pipeline->compiled && !pipeline->compile_pending) {
-                for (const std::string & prefix : *vk_pipeline_check_prefixes) {
+                // no prefix given: every pipeline
+                const std::vector<std::string> every = { std::string() };
+                for (const std::string & prefix : vk_pipeline_check_prefixes->empty() ? every : *vk_pipeline_check_prefixes) {
                     if (pipeline->name.rfind(prefix, 0) == 0) {
                         vk_pipeline_check_tasks->push_back({ pipeline, spv_size, spv_data, entrypoint, parameter_count, wg_denoms,
                                                              specialization_constants, disable_robustness,
@@ -17855,7 +17857,7 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
 }
 
 // Diagnostic: creates, one at a time, every pipeline of device `dev` whose name starts with one of the
-// comma-separated `prefixes`, and reports each through `cb`: status "start" before it is created (a
+// comma-separated `prefixes` (every pipeline where none is given), and reports each through `cb`: status "start" before it is created (a
 // driver that ends the process there leaves that as the last word), then "ok" or the driver's error.
 // A refused pipeline stays uncompiled. Returns how many were refused, or -1 for a device not there.
 typedef void (*ggml_backend_vk_pipeline_check_cb)(const char * name, const char * status, void * user);
