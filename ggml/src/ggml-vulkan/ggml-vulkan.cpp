@@ -5422,16 +5422,40 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->pfn_vkGetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)
                 vkGetDeviceProcAddr(device->device, "vkGetBufferDeviceAddress");
             if (!device->pfn_vkGetBufferDeviceAddress) {
-                // Same signature; some drivers only answer the extension's name.
-                device->pfn_vkGetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)
-                    vkGetDeviceProcAddr(device->device, "vkGetBufferDeviceAddressKHR");
-            }
-            if (!device->pfn_vkGetBufferDeviceAddress) {
                 GGML_LOG_WARN("ggml_vulkan: %s: buffer address entry point missing, disabling BDA paths\n", device->name.c_str());
                 device->buffer_device_address = false;
                 device->coopmat2 = false;
             }
         }
+        // The timeline-semaphore commands are 1.2 core and go through the global dispatcher, which took
+        // them from vkGetInstanceProcAddr. Where the core name answered NULL there, Vulkan-Hpp falls back
+        // to the KHR alias, which the loader does answer - but this device never enabled
+        // VK_KHR_timeline_semaphore, so that trampoline jumps to an empty slot: a SIGSEGV at pc 0 that a
+        // NULL check on the dispatcher cannot see. The device's own core pointer is the one to call.
+        // The dispatcher is global, so it is taken only when this is the one Vulkan device (a device's
+        // pointer is not valid for another); without it, stop with the command named.
+        if (vk_instance.device_indices.size() == 1) {
+            auto & d = VULKAN_HPP_DEFAULT_DISPATCHER;
+            std::string missing;
+#define GGML_VK_RESOLVE_ON_DEVICE(cmd)                                                                     \
+            if (auto f = (PFN_##cmd) vkGetDeviceProcAddr(device->device, #cmd)) {                          \
+                if (!d.cmd || d.cmd == d.cmd##KHR) {                                                       \
+                    GGML_LOG_WARN("ggml_vulkan: %s: " #cmd " was %s on the instance; using the device's\n", \
+                                  device->name.c_str(), d.cmd ? "only the KHR alias" : "NULL");            \
+                }                                                                                           \
+                d.cmd = f;                                                                                  \
+            } else {                                                                                        \
+                missing += std::string(missing.empty() ? "" : ", ") + #cmd;                                 \
+            }
+            GGML_VK_RESOLVE_ON_DEVICE(vkWaitSemaphores)
+            GGML_VK_RESOLVE_ON_DEVICE(vkSignalSemaphore)
+            GGML_VK_RESOLVE_ON_DEVICE(vkGetSemaphoreCounterValue)
+#undef GGML_VK_RESOLVE_ON_DEVICE
+            if (!missing.empty()) {
+                GGML_ABORT("ggml_vulkan: %s: reports Vulkan 1.2 but exposes no %s", device->name.c_str(), missing.c_str());
+            }
+        }
+
         if (device->external_memory_host) {
             device->pfn_vkGetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)
                 vkGetDeviceProcAddr(device->device, "vkGetMemoryHostPointerPropertiesEXT");
