@@ -13,6 +13,13 @@
 
 #include "mul_mat_vec_iface.glsl"
 
+// The four bytes of a word as floats, extracted with 32-bit shifts rather than unpack8: Qualcomm's
+// Adreno compiler (seen: Adreno 730, Vulkan 1.1 driver) refuses every module that holds an 8-bit
+// vector, while scalar 8-bit loads compile. The values are the same; the K-quant mat-vecs use this.
+vec4 unpack8_vec4(const uint v) {
+    return vec4(v & 0xFFu, (v >> 8) & 0xFFu, (v >> 16) & 0xFFu, v >> 24);
+}
+
 layout (push_constant) uniform parameter
 {
     uint ncols;

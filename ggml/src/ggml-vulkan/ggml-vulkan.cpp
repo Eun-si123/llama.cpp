@@ -4676,6 +4676,24 @@ static bool ggml_vk_matmul_usable(const vk_device & device_c, ggml_type type, bo
     return state == 1;
 }
 
+// Whether an op whose quantized matmul was refused can still run here as the dequantize-to-f16
+// shader followed by the f16 matmul, both created by the driver. The f16 copy of the whole weight
+// is one storage buffer, so it must fit the device's storage-buffer range.
+static bool ggml_vk_dequant_matmul_usable(const vk_device & device_c, const ggml_tensor * src0, bool id) {
+    vk_device device = device_c;
+    if (!ggml_is_quantized(src0->type) || !ggml_vk_dim01_contiguous(src0)) {
+        return false;
+    }
+    if (sizeof(ggml_fp16_t) * (uint64_t) ggml_nelements(src0) > device->properties.limits.maxStorageBufferRange) {
+        return false;
+    }
+    vk_pipeline & dequant = device->pipeline_dequant[src0->type];
+    if (!dequant || !(dequant->compiled || ggml_vk_try_compile(device, dequant))) {
+        return false;
+    }
+    return ggml_vk_matmul_usable(device, GGML_TYPE_F16, id);
+}
+
 // Below 1.2 the VkPhysicalDeviceVulkan1{1,2}Features/Properties structs do not exist for the driver:
 // a 1.1 driver leaves them unfilled in a query and ignores them in vkCreateDevice. On such a device
 // (seen: Adreno 730 behind a 1.4 loader, reporting 1.1.128 and offering the 1.2 features as KHR/EXT
@@ -7205,6 +7223,10 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
 static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipeline_map(
         ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec,
         bool mul_mat_id = false, bool stream_k = false) {
+    if (ggml_is_quantized(src0_type) && !ggml_vk_matmul_usable(ctx->device, src0_type, mul_mat_id)) {
+        // The driver refused this type's matmul: the caller dequantizes to f16 and multiplies that.
+        return nullptr;
+    }
     bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, src0_type, src1_type, prec);
     vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k};
     auto it = ctx->device->pipeline_matmul.find(key);
@@ -17061,7 +17083,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                                             : ((op->ne[1] == 1 || (op->ne[1] <= (int64_t) ggml_vk_mul_mat_vec_max_cols(device) &&
                                                                    op->src[1]->ne[2] * op->src[1]->ne[3] == 1)) &&
                                                !device->dmmv_refused[src0_type]);
-                    if (!mat_vec && !ggml_vk_matmul_usable(device, src0_type, id)) {
+                    if (!mat_vec && !ggml_vk_matmul_usable(device, src0_type, id) &&
+                        !ggml_vk_dequant_matmul_usable(device, op->src[0], id)) {
                         return false;
                     }
                 }
