@@ -4536,6 +4536,97 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
 
 static void ggml_vk_device_start_keepalive(vk_device& device);
 
+// Below 1.2 the VkPhysicalDeviceVulkan1{1,2}Features/Properties structs do not exist for the driver:
+// a 1.1 driver leaves them unfilled in a query and ignores them in vkCreateDevice. On such a device
+// (seen: Adreno 730 behind a 1.4 loader, reporting 1.1.128 and offering the 1.2 features as KHR/EXT
+// extensions) every feature this backend reads comes from its extension's own struct, and that
+// extension is enabled by name, which is also what makes its KHR commands valid to call.
+struct vk_pre12_features {
+    VkPhysicalDevice16BitStorageFeatures storage16{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
+    VkPhysicalDeviceShaderFloat16Int8Features float16_int8{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES };
+    VkPhysicalDevice8BitStorageFeatures storage8{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES };
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES };
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES };
+    VkPhysicalDeviceVulkanMemoryModelFeatures memory_model{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES };
+    VkPhysicalDeviceScalarBlockLayoutFeatures scalar_block{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES };
+    VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures subgroup_types{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES };
+    VkPhysicalDeviceUniformBufferStandardLayoutFeatures ubo_layout{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES };
+    VkPhysicalDeviceHostQueryResetFeatures host_query_reset{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES };
+};
+
+static bool ggml_vk_has_extension(const std::vector<vk::ExtensionProperties> & exts, const char * name) {
+    for (const auto & e : exts) {
+        if (strcmp(e.extensionName, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ggml_vk_push_extension_once(std::vector<const char *> & enabled, const char * name) {
+    for (const char * e : enabled) {
+        if (strcmp(e, name) == 0) {
+            return;
+        }
+    }
+    enabled.push_back(name);
+}
+
+// Links each struct whose extension the device offers (the 16-bit storage one is core 1.1) after
+// `last`, and, when `enable` is given, enables those extensions and the ones the shaders' SPIR-V
+// relies on without a feature struct.
+static void ggml_vk_pre12_chain(vk_pre12_features & f, const std::vector<vk::ExtensionProperties> & exts,
+                                VkBaseOutStructure *& last, std::vector<const char *> * enable) {
+    const auto link = [&](void * s, const char * ext) {
+        if (ext && !ggml_vk_has_extension(exts, ext)) {
+            return;
+        }
+        last->pNext = (VkBaseOutStructure *) s;
+        last = (VkBaseOutStructure *) s;
+        if (ext && enable) {
+            ggml_vk_push_extension_once(*enable, ext);
+        }
+    };
+    link(&f.storage16, nullptr);
+    link(&f.float16_int8, "VK_KHR_shader_float16_int8");
+    link(&f.storage8, "VK_KHR_8bit_storage");
+    link(&f.bda, "VK_KHR_buffer_device_address");
+    link(&f.timeline, "VK_KHR_timeline_semaphore");
+    link(&f.memory_model, "VK_KHR_vulkan_memory_model");
+    link(&f.scalar_block, "VK_EXT_scalar_block_layout");
+    link(&f.subgroup_types, "VK_KHR_shader_subgroup_extended_types");
+    link(&f.ubo_layout, "VK_KHR_uniform_buffer_standard_layout");
+    link(&f.host_query_reset, "VK_EXT_host_query_reset");
+    if (enable) {
+        for (const char * e : { "VK_KHR_shader_float_controls", "VK_KHR_spirv_1_4" }) {
+            if (ggml_vk_has_extension(exts, e)) {
+                ggml_vk_push_extension_once(*enable, e);
+            }
+        }
+    }
+}
+
+// The fields the rest of the backend reads from the 1.1/1.2 structs, from the extensions' ones.
+static void ggml_vk_pre12_copy(const vk_pre12_features & f, VkPhysicalDeviceVulkan11Features & v11,
+                               VkPhysicalDeviceVulkan12Features & v12) {
+    v11.storageBuffer16BitAccess = f.storage16.storageBuffer16BitAccess;
+    v11.uniformAndStorageBuffer16BitAccess = f.storage16.uniformAndStorageBuffer16BitAccess;
+    v11.storagePushConstant16 = f.storage16.storagePushConstant16;
+    v12.shaderFloat16 = f.float16_int8.shaderFloat16;
+    v12.shaderInt8 = f.float16_int8.shaderInt8;
+    v12.storageBuffer8BitAccess = f.storage8.storageBuffer8BitAccess;
+    v12.uniformAndStorageBuffer8BitAccess = f.storage8.uniformAndStorageBuffer8BitAccess;
+    v12.storagePushConstant8 = f.storage8.storagePushConstant8;
+    v12.bufferDeviceAddress = f.bda.bufferDeviceAddress;
+    v12.timelineSemaphore = f.timeline.timelineSemaphore;
+    v12.vulkanMemoryModel = f.memory_model.vulkanMemoryModel;
+    v12.vulkanMemoryModelDeviceScope = f.memory_model.vulkanMemoryModelDeviceScope;
+    v12.scalarBlockLayout = f.scalar_block.scalarBlockLayout;
+    v12.shaderSubgroupExtendedTypes = f.subgroup_types.shaderSubgroupExtendedTypes;
+    v12.uniformBufferStandardLayout = f.ubo_layout.uniformBufferStandardLayout;
+    v12.hostQueryReset = f.host_query_reset.hostQueryReset;
+}
+
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -4559,6 +4650,7 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         device->physical_device = physical_devices[dev_num];
         const std::vector<vk::ExtensionProperties> ext_props = device->physical_device.enumerateDeviceExtensionProperties();
+        const bool pre12 = device->physical_device.getProperties().apiVersion < VK_API_VERSION_1_2;
 
         device->architecture = get_device_architecture(device->physical_device);
 
@@ -4692,13 +4784,28 @@ vk_device ggml_vk_get_device(size_t idx) {
         vk::PhysicalDeviceShaderIntegerDotProductPropertiesKHR shader_integer_dot_product_props;
         vk::PhysicalDeviceExternalMemoryHostPropertiesEXT external_memory_host_props;
 
+        vk::PhysicalDeviceFloatControlsProperties float_controls_props;
+
         props2.pNext = &props3;
         props3.pNext = &subgroup_props;
-        subgroup_props.pNext = &driver_props;
-        driver_props.pNext = &vk11_props;
-        vk11_props.pNext = &vk12_props;
 
-        VkBaseOutStructure * last_struct = (VkBaseOutStructure *)&vk12_props;
+        VkBaseOutStructure * last_struct = (VkBaseOutStructure *)&subgroup_props;
+        if (!pre12) {
+            subgroup_props.pNext = &driver_props;
+            driver_props.pNext = &vk11_props;
+            vk11_props.pNext = &vk12_props;
+            last_struct = (VkBaseOutStructure *)&vk12_props;
+        } else {
+            // vk11_props/vk12_props are filled from these after the query.
+            if (ggml_vk_has_extension(ext_props, "VK_KHR_driver_properties")) {
+                last_struct->pNext = (VkBaseOutStructure *)&driver_props;
+                last_struct = (VkBaseOutStructure *)&driver_props;
+            }
+            if (ggml_vk_has_extension(ext_props, "VK_KHR_shader_float_controls")) {
+                last_struct->pNext = (VkBaseOutStructure *)&float_controls_props;
+                last_struct = (VkBaseOutStructure *)&float_controls_props;
+            }
+        }
 
         if (maintenance4_support) {
             last_struct->pNext = (VkBaseOutStructure *)&props4;
@@ -4738,6 +4845,16 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->physical_device.getProperties2(&props2);
         device->properties = props2.properties;
         device->vendor_id = device->properties.vendorID;
+        if (pre12) {
+            vk11_props.subgroupSupportedStages = subgroup_props.supportedStages;
+            vk11_props.subgroupSupportedOperations = subgroup_props.supportedOperations;
+            vk12_props.shaderRoundingModeRTEFloat16 = float_controls_props.shaderRoundingModeRTEFloat16;
+            vk12_props.shaderDenormPreserveFloat16 = float_controls_props.shaderDenormPreserveFloat16;
+            if (!ggml_vk_has_extension(ext_props, "VK_KHR_driver_properties") && device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+                // Without the driver's id, keep the Adreno workarounds keyed on it.
+                driver_props.driverID = vk::DriverId::eQualcommProprietary;
+            }
+        }
         device->driver_id = driver_props.driverID;
 
         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
@@ -4875,17 +4992,23 @@ vk_device ggml_vk_get_device(size_t idx) {
         device_features2.pNext = nullptr;
         device_features2.features = (VkPhysicalDeviceFeatures)device_features;
 
-        VkPhysicalDeviceVulkan11Features vk11_features;
+        VkPhysicalDeviceVulkan11Features vk11_features {};
         vk11_features.pNext = nullptr;
         vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-        device_features2.pNext = &vk11_features;
 
-        VkPhysicalDeviceVulkan12Features vk12_features;
+        VkPhysicalDeviceVulkan12Features vk12_features {};
         vk12_features.pNext = nullptr;
         vk12_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        vk11_features.pNext = &vk12_features;
 
-        last_struct = (VkBaseOutStructure *)&vk12_features;
+        vk_pre12_features pre12_features;
+        if (!pre12) {
+            device_features2.pNext = &vk11_features;
+            vk11_features.pNext = &vk12_features;
+            last_struct = (VkBaseOutStructure *)&vk12_features;
+        } else {
+            last_struct = (VkBaseOutStructure *)&device_features2;
+            ggml_vk_pre12_chain(pre12_features, ext_props, last_struct, &device_extensions);
+        }
 
         VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR internally_synchronized_queues_features{};
         internally_synchronized_queues_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR;
@@ -5073,6 +5196,9 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
+        if (pre12) {
+            ggml_vk_pre12_copy(pre12_features, vk11_features, vk12_features);
+        }
 
         device->device_fault = device->device_fault && fault_features.deviceFault;
 
@@ -5279,14 +5405,14 @@ vk_device ggml_vk_get_device(size_t idx) {
             throw std::runtime_error("Unsupported device");
         }
 
-        device_extensions.push_back("VK_KHR_16bit_storage");
+        ggml_vk_push_extension_once(device_extensions, "VK_KHR_16bit_storage");
 
 #ifdef GGML_VULKAN_VALIDATE
         device_extensions.push_back("VK_KHR_shader_non_semantic_info");
 #endif
 
         if (device->fp16) {
-            device_extensions.push_back("VK_KHR_shader_float16_int8");
+            ggml_vk_push_extension_once(device_extensions, "VK_KHR_shader_float16_int8");
         }
 
 #if defined(VK_KHR_cooperative_matrix)
@@ -5418,9 +5544,24 @@ vk_device ggml_vk_get_device(size_t idx) {
         // The feature bit does not prove the Android loader exposed the device entry point.
         // Resolve these optional commands per device: replacing the global Hpp dispatcher with
         // one device's dispatch table would be unsafe with multiple physical devices.
+        // A device command by its core name, else by its extension's name where that extension was
+        // enabled on this device: only then is the alias valid to call (a 1.1 device answers the core
+        // name with NULL; a conformant one answers an alias of an unenabled extension with NULL too).
+        const auto device_command = [&](const char * core, const char * alias, const char * ext) -> PFN_vkVoidFunction {
+            PFN_vkVoidFunction f = vkGetDeviceProcAddr(device->device, core);
+            if (!f && alias) {
+                for (const char * e : device_extensions) {
+                    if (strcmp(e, ext) == 0) {
+                        return vkGetDeviceProcAddr(device->device, alias);
+                    }
+                }
+            }
+            return f;
+        };
+
         if (device->buffer_device_address) {
             device->pfn_vkGetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)
-                vkGetDeviceProcAddr(device->device, "vkGetBufferDeviceAddress");
+                device_command("vkGetBufferDeviceAddress", "vkGetBufferDeviceAddressKHR", "VK_KHR_buffer_device_address");
             if (!device->pfn_vkGetBufferDeviceAddress) {
                 GGML_LOG_WARN("ggml_vulkan: %s: buffer address entry point missing, disabling BDA paths\n", device->name.c_str());
                 device->buffer_device_address = false;
@@ -5428,31 +5569,36 @@ vk_device ggml_vk_get_device(size_t idx) {
             }
         }
         // The timeline-semaphore commands are 1.2 core and go through the global dispatcher, which took
-        // them from vkGetInstanceProcAddr. Where the core name answered NULL there, Vulkan-Hpp falls back
-        // to the KHR alias, which the loader does answer - but this device never enabled
-        // VK_KHR_timeline_semaphore, so that trampoline jumps to an empty slot: a SIGSEGV at pc 0 that a
-        // NULL check on the dispatcher cannot see. The device's own core pointer is the one to call.
-        // The dispatcher is global, so it is taken only when this is the one Vulkan device (a device's
-        // pointer is not valid for another); without it, stop with the command named.
+        // them from vkGetInstanceProcAddr. There a core name can be NULL, or - behind a newer loader -
+        // a trampoline into a slot a 1.1 driver never filled; where it was NULL, Vulkan-Hpp falls back
+        // to the KHR alias, valid only if this device enabled VK_KHR_timeline_semaphore. Either way the
+        // call is a SIGSEGV at pc 0 that a NULL check on the dispatcher cannot see. The device's own
+        // command is the one to call. The dispatcher is global, so it is taken only when this is the
+        // one Vulkan device (instance init keeps a pre-1.2 device only then); without it, stop with
+        // the command named.
         if (vk_instance.device_indices.size() == 1) {
             auto & d = VULKAN_HPP_DEFAULT_DISPATCHER;
             std::string missing;
-#define GGML_VK_RESOLVE_ON_DEVICE(cmd)                                                                     \
-            if (auto f = (PFN_##cmd) vkGetDeviceProcAddr(device->device, #cmd)) {                          \
-                if (!d.cmd || d.cmd == d.cmd##KHR) {                                                       \
-                    GGML_LOG_WARN("ggml_vulkan: %s: " #cmd " was %s on the instance; using the device's\n", \
-                                  device->name.c_str(), d.cmd ? "only the KHR alias" : "NULL");            \
+#define GGML_VK_RESOLVE_ON_DEVICE(cmd, ext)                                                                \
+            if (auto f = (PFN_##cmd) device_command(#cmd, #cmd "KHR", ext)) {                              \
+                if (!d.cmd || d.cmd == d.cmd##KHR || pre12) {                                               \
+                    GGML_LOG_INFO("ggml_vulkan: %s: " #cmd " taken from the device\n", device->name.c_str()); \
                 }                                                                                           \
                 d.cmd = f;                                                                                  \
+                d.cmd##KHR = f;                                                                             \
             } else {                                                                                        \
                 missing += std::string(missing.empty() ? "" : ", ") + #cmd;                                 \
             }
-            GGML_VK_RESOLVE_ON_DEVICE(vkWaitSemaphores)
-            GGML_VK_RESOLVE_ON_DEVICE(vkSignalSemaphore)
-            GGML_VK_RESOLVE_ON_DEVICE(vkGetSemaphoreCounterValue)
+            GGML_VK_RESOLVE_ON_DEVICE(vkWaitSemaphores, "VK_KHR_timeline_semaphore")
+            GGML_VK_RESOLVE_ON_DEVICE(vkSignalSemaphore, "VK_KHR_timeline_semaphore")
+            GGML_VK_RESOLVE_ON_DEVICE(vkGetSemaphoreCounterValue, "VK_KHR_timeline_semaphore")
 #undef GGML_VK_RESOLVE_ON_DEVICE
             if (!missing.empty()) {
-                GGML_ABORT("ggml_vulkan: %s: reports Vulkan 1.2 but exposes no %s", device->name.c_str(), missing.c_str());
+                GGML_ABORT("ggml_vulkan: %s: no device command for %s", device->name.c_str(), missing.c_str());
+            }
+            // Reached only with the perf logger on; never fatal.
+            if (auto f = (PFN_vkResetQueryPool) device_command("vkResetQueryPool", "vkResetQueryPoolEXT", "VK_EXT_host_query_reset")) {
+                d.vkResetQueryPool = f;
             }
         }
 
@@ -5723,12 +5869,16 @@ static void ggml_vk_print_gpu_info(size_t idx) {
     vk::PhysicalDeviceSubgroupProperties subgroup_props;
     vk::PhysicalDeviceDriverProperties driver_props;
     vk::PhysicalDeviceShaderIntegerDotProductPropertiesKHR shader_integer_dot_product_props;
+    const bool pre12 = physical_device.getProperties().apiVersion < VK_API_VERSION_1_2;
     props2.pNext = &props3;
     props3.pNext = &subgroup_props;
-    subgroup_props.pNext = &driver_props;
 
     // Pointer to the last chain element
-    VkBaseOutStructure * last_struct = (VkBaseOutStructure *)&driver_props;
+    VkBaseOutStructure * last_struct = (VkBaseOutStructure *)&subgroup_props;
+    if (!pre12 || ggml_vk_has_extension(ext_props, "VK_KHR_driver_properties")) {
+        subgroup_props.pNext = &driver_props;
+        last_struct = (VkBaseOutStructure *)&driver_props;
+    }
 
     if (integer_dot_product) {
         last_struct->pNext = (VkBaseOutStructure *)&shader_integer_dot_product_props;
@@ -5741,18 +5891,24 @@ static void ggml_vk_print_gpu_info(size_t idx) {
     device_features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     device_features2.pNext = nullptr;
 
-    VkPhysicalDeviceVulkan11Features vk11_features;
+    VkPhysicalDeviceVulkan11Features vk11_features {};
     vk11_features.pNext = nullptr;
     vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-    device_features2.pNext = &vk11_features;
 
-    VkPhysicalDeviceVulkan12Features vk12_features;
+    VkPhysicalDeviceVulkan12Features vk12_features {};
     vk12_features.pNext = nullptr;
     vk12_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-    vk11_features.pNext = &vk12_features;
 
     // Pointer to the last chain element
-    last_struct = (VkBaseOutStructure *)&vk12_features;
+    vk_pre12_features pre12_features;
+    if (!pre12) {
+        device_features2.pNext = &vk11_features;
+        vk11_features.pNext = &vk12_features;
+        last_struct = (VkBaseOutStructure *)&vk12_features;
+    } else {
+        last_struct = (VkBaseOutStructure *)&device_features2;
+        ggml_vk_pre12_chain(pre12_features, ext_props, last_struct, nullptr);
+    }
 
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR coopmat_features;
@@ -5830,6 +5986,9 @@ static void ggml_vk_print_gpu_info(size_t idx) {
 #endif
 
     vkGetPhysicalDeviceFeatures2(physical_device, &device_features2);
+    if (pre12) {
+        ggml_vk_pre12_copy(pre12_features, vk11_features, vk12_features);
+    }
 
     fp16 = fp16 && vk12_features.shaderFloat16;
 
@@ -6152,6 +6311,19 @@ void ggml_vk_instance_init() {
             GGML_LOG_INFO("ggml_vulkan: No devices found.\n");
             return;
         }
+    }
+    // A pre-1.2 device needs the global dispatcher's 1.2 commands replaced by its own
+    // (ggml_vk_get_device), which is only sound when it is the one Vulkan device.
+    if (vk_instance.device_indices.size() > 1) {
+        auto & ids = vk_instance.device_indices;
+        ids.erase(std::remove_if(ids.begin(), ids.end(), [&](size_t i) {
+            const vk::PhysicalDeviceProperties p = devices[i].getProperties();
+            if (p.apiVersion >= VK_API_VERSION_1_2) {
+                return false;
+            }
+            GGML_LOG_WARN("ggml_vulkan: skipping %s: below Vulkan 1.2 it must be the only Vulkan device\n", p.deviceName.data());
+            return true;
+        }), ids.end());
     }
     GGML_LOG_DEBUG("ggml_vulkan: Found %zu Vulkan devices:\n", vk_instance.device_indices.size());
 
@@ -17622,16 +17794,31 @@ bool ggml_vk_instance_debug_utils_ext_available(
     UNUSED(instance_extensions);
 }
 
-// The instance version only says what the loader speaks. A device behind it can still report 1.1,
-// and then the 1.2-core entry points this backend calls (buffer device address, timeline
-// semaphores) may resolve to NULL: on some Adreno drivers that is a SIGSEGV at pc 0 on the first
-// buffer. Such a device is skipped instead; the Vulkan12 feature structs are not defined for it either.
+// The instance version only says what the loader speaks. A device behind it can report 1.1 (seen:
+// Adreno 730 behind a 1.4 loader) and offer the 1.2 features this backend needs only as extensions.
+// Such a device is driven through them (vk_pre12_features), which needs timeline semaphores at least;
+// below 1.2 without them, the device is skipped, as is anything below 1.1.
 static bool ggml_vk_device_api_supported(const vk::PhysicalDevice & vkdev) {
     const vk::PhysicalDeviceProperties props = vkdev.getProperties();
     if (props.apiVersion >= VK_API_VERSION_1_2) {
         return true;
     }
-    GGML_LOG_WARN("ggml_vulkan: skipping %s: device reports Vulkan %u.%u.%u, the backend needs 1.2\n",
+    if (props.apiVersion >= VK_API_VERSION_1_1) {
+        const std::vector<vk::ExtensionProperties> exts = vkdev.enumerateDeviceExtensionProperties();
+        if (ggml_vk_has_extension(exts, "VK_KHR_timeline_semaphore")) {
+            VkPhysicalDeviceTimelineSemaphoreFeatures timeline{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES };
+            VkPhysicalDeviceFeatures2 features2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+            features2.pNext = &timeline;
+            vkGetPhysicalDeviceFeatures2(vkdev, &features2);
+            if (timeline.timelineSemaphore) {
+                GGML_LOG_INFO("ggml_vulkan: %s reports Vulkan %u.%u.%u: using its 1.2 features through extensions\n",
+                              props.deviceName.data(), VK_API_VERSION_MAJOR(props.apiVersion),
+                              VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion));
+                return true;
+            }
+        }
+    }
+    GGML_LOG_WARN("ggml_vulkan: skipping %s: device reports Vulkan %u.%u.%u without VK_KHR_timeline_semaphore\n",
                   props.deviceName.data(), VK_API_VERSION_MAJOR(props.apiVersion),
                   VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion));
     return false;
@@ -17648,11 +17835,14 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
     VkPhysicalDeviceVulkan11Features vk11_features;
     vk11_features.pNext = nullptr;
     vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-    device_features2.pNext = &vk11_features;
+    // Below 1.2 the core 1.1 struct for the same field (the Vulkan11 one is not defined there).
+    VkPhysicalDevice16BitStorageFeatures storage16{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
+    const bool pre12 = vkdev.getProperties().apiVersion < VK_API_VERSION_1_2;
+    device_features2.pNext = pre12 ? (void *) &storage16 : (void *) &vk11_features;
 
     vkGetPhysicalDeviceFeatures2(vkdev, &device_features2);
 
-    return vk11_features.storageBuffer16BitAccess;
+    return pre12 ? storage16.storageBuffer16BitAccess : vk11_features.storageBuffer16BitAccess;
 }
 
 bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch) {
