@@ -767,6 +767,10 @@ struct vk_device_struct {
     // another path: a mat-vec the matmul, a get_rows or cpy the CPU.
     std::array<bool, GGML_TYPE_COUNT> dmmv_refused {};
     std::array<bool, GGML_TYPE_COUNT> dmmv_id_refused {};
+    // the same for the matmuls, asked lazily per type (ggml_vk_matmul_usable): 0 unasked, 1 usable, 2 refused
+    std::array<uint8_t, GGML_TYPE_COUNT> matmul_state {};
+    std::array<uint8_t, GGML_TYPE_COUNT> matmul_id_state {};
+    bool check_refusals {};
     PFN_vkGetBufferDeviceAddress pfn_vkGetBufferDeviceAddress {};
     PFN_vkGetMemoryHostPointerPropertiesEXT pfn_vkGetMemoryHostPointerPropertiesEXT {};
     bool vulkan_memory_model;

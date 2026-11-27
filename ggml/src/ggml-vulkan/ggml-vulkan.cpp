@@ -4600,6 +4600,7 @@ static void ggml_vk_find_refused_pipelines(vk_device & device) {
     if (device->driver_id != vk::DriverId::eQualcommProprietary && !test_hook) {
         return;
     }
+    device->check_refusals = true;
     std::string mv, mvid;
     for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
         bool any = false, ok = true;
@@ -4635,6 +4636,42 @@ static void ggml_vk_find_refused_pipelines(vk_device & device) {
         GGML_LOG_INFO("ggml_vulkan: %s: mat-vec refused by the driver for [%s], by expert for [%s]: those run as matmuls\n",
                       device->name.c_str(), mv.c_str(), mvid.c_str());
     }
+}
+
+// Whether the matmuls of `type` (by expert when `id`) are created on this device. Asked the first
+// time an op of that type is offered, and only where refusals are looked for: every tile size and
+// alignment of every matmul pipeline registered for it, f16 and f32 activations, either
+// accumulator. A refused one makes the whole set unusable, so the op goes to the CPU rather than to
+// a pipeline the driver will not create.
+static bool ggml_vk_matmul_usable(const vk_device & device_c, ggml_type type, bool id) {
+    vk_device device = device_c;
+    if (!device->check_refusals) {
+        return true;
+    }
+    uint8_t & state = id ? device->matmul_id_state[type] : device->matmul_state[type];
+    if (state == 0) {
+        bool ok = true;
+        for (auto & entry : device->pipeline_matmul) {
+            if (entry.first.type_a != type || entry.first.mul_mat_id != id) {
+                continue;
+            }
+            for (vk_matmul_pipeline_pair & pair : entry.second) {
+                for (vk_pipeline * p : { &pair.unaligned, &pair.aligned }) {
+                    if (*p && !(*p)->compiled) {
+                        ok = ggml_vk_try_compile(device, *p) && ok;
+                    } else if (*p && (*p)->refused) {
+                        ok = false;
+                    }
+                }
+            }
+        }
+        state = ok ? 1 : 2;
+        if (!ok) {
+            GGML_LOG_INFO("ggml_vulkan: %s: %s matmul%s refused by the driver: it runs on the CPU\n",
+                          device->name.c_str(), ggml_type_name(type), id ? " by expert" : "");
+        }
+    }
+    return state == 1;
 }
 
 // Below 1.2 the VkPhysicalDeviceVulkan1{1,2}Features/Properties structs do not exist for the driver:
@@ -17014,6 +17051,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_MUL_MAT_ID:
             {
                 ggml_type src0_type = op->src[0]->type;
+                if (device->check_refusals) {
+                    // The path the dispatch will take: the mat-vec where it is chosen and created, the
+                    // matmul otherwise; a refused matmul leaves the op to the CPU.
+                    const bool id = op->op == GGML_OP_MUL_MAT_ID;
+                    const bool mat_vec = id ? ggml_vk_use_mul_mat_vec_id(device, op)
+                                            : ((op->ne[1] == 1 || (op->ne[1] <= (int64_t) ggml_vk_mul_mat_vec_max_cols(device) &&
+                                                                   op->src[1]->ne[2] * op->src[1]->ne[3] == 1)) &&
+                                               !device->dmmv_refused[src0_type]);
+                    if (!mat_vec && !ggml_vk_matmul_usable(device, src0_type, id)) {
+                        return false;
+                    }
+                }
                 if (op->op == GGML_OP_MUL_MAT_ID) {
                     if (!ggml_vk_use_mul_mat_vec_id(device, op)) {
                         const ggml_tensor * ids = op->src[2];
