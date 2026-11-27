@@ -262,6 +262,8 @@ struct vk_pipeline_struct {
     bool compile_pending {};
     // set to true when the shader has been compiled
     std::atomic<bool> compiled {};
+    // the driver would not create it (see vk_device_struct::dmmv_refused); never dispatched
+    bool refused {};
     // number of registers used, extracted from pipeline executable properties
     uint32_t register_count {};
 
@@ -759,6 +761,12 @@ struct vk_device_struct {
     bool multi_add;
     bool shader_int64;
     bool buffer_device_address;
+    // Qualcomm's proprietary compiler refuses whole families of pipelines (createComputePipeline:
+    // ErrorUnknown; on an Adreno 730 every quantized mat-vec but q4_0's, while their matmuls compile).
+    // Found at device creation (ggml_vk_find_refused_pipelines); the ops that would need one take
+    // another path: a mat-vec the matmul, a get_rows or cpy the CPU.
+    std::array<bool, GGML_TYPE_COUNT> dmmv_refused {};
+    std::array<bool, GGML_TYPE_COUNT> dmmv_id_refused {};
     PFN_vkGetBufferDeviceAddress pfn_vkGetBufferDeviceAddress {};
     PFN_vkGetMemoryHostPointerPropertiesEXT pfn_vkGetMemoryHostPointerPropertiesEXT {};
     bool vulkan_memory_model;
