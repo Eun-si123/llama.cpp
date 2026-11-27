@@ -690,7 +690,8 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         pipeline->shader_module = device->device.createShaderModule(shader_module_create_info);
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: shader module creation failed for " << pipeline->name << ": " << e.what() << std::endl;
-        throw;
+        // The name in the exception too: where it is not caught, its text is what a process says last.
+        throw vk::SystemError(e.code(), std::string(e.what()) + " (shader module " + pipeline->name + ")");
     }
 
     vk::PushConstantRange pcr(
@@ -704,7 +705,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         pipeline->layout = device->device.createPipelineLayout(pipeline_layout_create_info);
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: pipeline layout creation failed for " << pipeline->name << ": " << e.what() << std::endl;
-        throw;
+        throw vk::SystemError(e.code(), std::string(e.what()) + " (pipeline layout " + pipeline->name + ")");
     }
 
     std::vector<vk::SpecializationMapEntry> specialization_entries(specialization_constants.size());
@@ -774,7 +775,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
-        throw;
+        throw vk::SystemError(e.code(), std::string(e.what()) + " (pipeline " + pipeline->name + ")");
     }
 
     if (vk_instance.debug_utils_support) {
@@ -1956,6 +1957,12 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device) {
     return major > 2 || (major == 2 && build >= 416);
 }
 
+// Diagnostic (ggml_backend_vk_check_pipelines): while set, the walk below also collects every pipeline
+// not yet compiled whose name starts with one of these prefixes, for the caller to create one at a time
+// outside the compile lock and report on.
+static const std::vector<std::string> * vk_pipeline_check_prefixes = nullptr;
+static std::vector<CompileTask> * vk_pipeline_check_tasks = nullptr;
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -2271,6 +2278,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #if defined(VK_EXT_shader_64bit_indexing)
                 pipeline->is_64b_indexing = (i == 1);
 #endif
+            }
+
+            if (vk_pipeline_check_tasks && !requested && !pipeline->compiled && !pipeline->compile_pending) {
+                for (const std::string & prefix : *vk_pipeline_check_prefixes) {
+                    if (pipeline->name.rfind(prefix, 0) == 0) {
+                        vk_pipeline_check_tasks->push_back({ pipeline, spv_size, spv_data, entrypoint, parameter_count, wg_denoms,
+                                                             specialization_constants, disable_robustness,
+                                                             require_full_subgroups, required_subgroup_size });
+                        break;
+                    }
+                }
             }
 
             // We only care about the pipeline this call asked for; the rest
@@ -17695,8 +17713,51 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+// Diagnostic: creates, one at a time, every pipeline of device `dev` whose name starts with one of the
+// comma-separated `prefixes`, and reports each through `cb`: status "start" before it is created (a
+// driver that ends the process there leaves that as the last word), then "ok" or the driver's error.
+// A refused pipeline stays uncompiled. Returns how many were refused, or -1 for a device not there.
+typedef void (*ggml_backend_vk_pipeline_check_cb)(const char * name, const char * status, void * user);
+static int ggml_backend_vk_check_pipelines(size_t dev, const char * prefixes, ggml_backend_vk_pipeline_check_cb cb, void * user) {
+    ggml_vk_instance_init();
+    if (!prefixes || !cb || dev >= vk_instance.device_indices.size()) {
+        return -1;
+    }
+    vk_device device = ggml_vk_get_device(dev);
+    std::vector<std::string> wanted;
+    std::stringstream list(prefixes);
+    for (std::string p; std::getline(list, p, ',');) {
+        if (!p.empty()) {
+            wanted.push_back(p);
+        }
+    }
+    std::vector<CompileTask> tasks;
+    vk_pipeline_check_prefixes = &wanted;
+    vk_pipeline_check_tasks = &tasks;
+    ggml_vk_load_shaders(device);
+    vk_pipeline_check_prefixes = nullptr;
+    vk_pipeline_check_tasks = nullptr;
+    int refused = 0;
+    for (CompileTask & t : tasks) {
+        cb(t.pipeline->name.c_str(), "start", user);
+        try {
+            ggml_vk_create_pipeline_func(device, t.pipeline, t.spv_size, t.spv_data, t.entrypoint, t.parameter_count,
+                                         t.wg_denoms, t.specialization_constants, t.disable_robustness,
+                                         t.require_full_subgroups, t.required_subgroup_size);
+            cb(t.pipeline->name.c_str(), "ok", user);
+        } catch (const std::exception & e) {
+            ++refused;
+            cb(t.pipeline->name.c_str(), e.what(), user);
+        }
+    }
+    return refused;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_vk_check_pipelines") == 0) {
+        return (void *) ggml_backend_vk_check_pipelines;
+    }
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *) ggml_backend_vk_comm_init;
