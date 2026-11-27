@@ -5422,6 +5422,11 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->pfn_vkGetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)
                 vkGetDeviceProcAddr(device->device, "vkGetBufferDeviceAddress");
             if (!device->pfn_vkGetBufferDeviceAddress) {
+                // Same signature; some drivers only answer the extension's name.
+                device->pfn_vkGetBufferDeviceAddress = (PFN_vkGetBufferDeviceAddress)
+                    vkGetDeviceProcAddr(device->device, "vkGetBufferDeviceAddressKHR");
+            }
+            if (!device->pfn_vkGetBufferDeviceAddress) {
                 GGML_LOG_WARN("ggml_vulkan: %s: buffer address entry point missing, disabling BDA paths\n", device->name.c_str());
                 device->buffer_device_address = false;
                 device->coopmat2 = false;
@@ -5880,6 +5885,8 @@ DispatchLoaderDynamic & ggml_vk_default_dispatcher() {
     return ggml_vk_default_dispatcher_instance;
 }
 
+static bool ggml_vk_device_api_supported(const vk::PhysicalDevice & vkdev);
+
 void ggml_vk_instance_init() {
     if (vk_instance_initialized) {
         return;
@@ -5993,6 +6000,10 @@ void ggml_vk_instance_init() {
                 std::cerr << "ggml_vulkan: Invalid device index " << tmp << " in GGML_VK_VISIBLE_DEVICES." << std::endl;
                 throw std::runtime_error("Invalid Vulkan device index");
             }
+            // Named by hand is still not a device this backend can drive below 1.2.
+            if (!ggml_vk_device_api_supported(vk_instance.instance.enumeratePhysicalDevices()[tmp])) {
+                continue;
+            }
             vk_instance.device_indices.push_back(tmp);
         }
     } else {
@@ -6105,7 +6116,8 @@ void ggml_vk_instance_init() {
         // If only CPU devices are available, return without devices.
         if (vk_instance.device_indices.empty()) {
             for (size_t i = 0; i < devices.size(); i++) {
-                if (devices[i].getProperties().deviceType != vk::PhysicalDeviceType::eCpu) {
+                if (devices[i].getProperties().deviceType != vk::PhysicalDeviceType::eCpu &&
+                    ggml_vk_device_api_supported(devices[i])) {
                     vk_instance.device_indices.push_back(i);
                     break;
                 }
@@ -17586,7 +17598,26 @@ bool ggml_vk_instance_debug_utils_ext_available(
     UNUSED(instance_extensions);
 }
 
+// The instance version only says what the loader speaks. A device behind it can still report 1.1,
+// and then the 1.2-core entry points this backend calls (buffer device address, timeline
+// semaphores) may resolve to NULL: on some Adreno drivers that is a SIGSEGV at pc 0 on the first
+// buffer. Such a device is skipped instead; the Vulkan12 feature structs are not defined for it either.
+static bool ggml_vk_device_api_supported(const vk::PhysicalDevice & vkdev) {
+    const vk::PhysicalDeviceProperties props = vkdev.getProperties();
+    if (props.apiVersion >= VK_API_VERSION_1_2) {
+        return true;
+    }
+    GGML_LOG_WARN("ggml_vulkan: skipping %s: device reports Vulkan %u.%u.%u, the backend needs 1.2\n",
+                  props.deviceName.data(), VK_API_VERSION_MAJOR(props.apiVersion),
+                  VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion));
+    return false;
+}
+
 bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
+    if (!ggml_vk_device_api_supported(vkdev)) {
+        return false;
+    }
+
     VkPhysicalDeviceFeatures2 device_features2;
     device_features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 
