@@ -4681,7 +4681,8 @@ static bool ggml_vk_matmul_usable(const vk_device & device_c, ggml_type type, bo
 // is one storage buffer, so it must fit the device's storage-buffer range.
 static bool ggml_vk_dequant_matmul_usable(const vk_device & device_c, const ggml_tensor * src0, bool id) {
     vk_device device = device_c;
-    if (!ggml_is_quantized(src0->type) || !ggml_vk_dim01_contiguous(src0)) {
+    // The dequant shader reads the weight as one run of blocks: no gaps between matrices or experts.
+    if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src0)) {
         return false;
     }
     if (sizeof(ggml_fp16_t) * (uint64_t) ggml_nelements(src0) > device->properties.limits.maxStorageBufferRange) {
