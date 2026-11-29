@@ -1968,6 +1968,10 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device) {
     return major > 2 || (major == 2 && build >= 416);
 }
 
+// Diagnostic (ggml_backend_vk_force_matmul_tiles): the matmul tile sizes a device initialized after
+// the call enables, as a mask (1 small, 2 medium, 4 large); 0 leaves the vendor's choice.
+static int vk_forced_matmul_tiles = 0;
+
 // Diagnostic (ggml_backend_vk_check_pipelines): while set, the walk below also collects every pipeline
 // not yet compiled whose name starts with one of these prefixes, for the caller to create one at a time
 // outside the compile lock and report on.
@@ -5850,6 +5854,18 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->mul_mat_id_s[i] = false;
             }
 #endif
+            // Diagnostic (ggml_backend_vk_force_matmul_tiles): one tile size, or a set of them, in
+            // place of the vendor's choice, so each can be timed on a device.
+            if (vk_forced_matmul_tiles != 0) {
+                device->mul_mat_s[i] = device->mul_mat_id_s[i] = (vk_forced_matmul_tiles & 1) != 0;
+                device->mul_mat_m[i] = device->mul_mat_id_m[i] = (vk_forced_matmul_tiles & 2) != 0;
+                device->mul_mat_l[i] = device->mul_mat_id_l[i] = (vk_forced_matmul_tiles & 4) != 0;
+                if (i == 0) {
+                    GGML_LOG_INFO("ggml_vulkan: %s: matmul tiles forced to%s%s%s\n", device->name.c_str(),
+                                  (vk_forced_matmul_tiles & 1) ? " small" : "", (vk_forced_matmul_tiles & 2) ? " medium" : "",
+                                  (vk_forced_matmul_tiles & 4) ? " large" : "");
+                }
+            }
 
             device->mul_mat_l_int[i]    = device->mul_mat_l[i];
             device->mul_mat_m_int[i]    = device->mul_mat_m[i];
@@ -17885,6 +17901,12 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
 // driver that ends the process there leaves that as the last word), then "ok" or the driver's error.
 // A refused pipeline stays uncompiled. Returns how many were refused, or -1 for a device not there.
 typedef void (*ggml_backend_vk_pipeline_check_cb)(const char * name, const char * status, void * user);
+// Sets the matmul tile sizes the devices initialized after it enable (vk_forced_matmul_tiles): for
+// timing each on a device. Called before any backend of the device exists, in a process of its own.
+static void ggml_backend_vk_force_matmul_tiles(int mask) {
+    vk_forced_matmul_tiles = mask & 7;
+}
+
 static int ggml_backend_vk_check_pipelines(size_t dev, const char * prefixes, ggml_backend_vk_pipeline_check_cb cb, void * user) {
     ggml_vk_instance_init();
     if (!prefixes || !cb || dev >= vk_instance.device_indices.size()) {
@@ -17922,6 +17944,9 @@ static int ggml_backend_vk_check_pipelines(size_t dev, const char * prefixes, gg
 
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_vk_force_matmul_tiles") == 0) {
+        return (void *) ggml_backend_vk_force_matmul_tiles;
+    }
     if (strcmp(name, "ggml_backend_vk_check_pipelines") == 0) {
         return (void *) ggml_backend_vk_check_pipelines;
     }
