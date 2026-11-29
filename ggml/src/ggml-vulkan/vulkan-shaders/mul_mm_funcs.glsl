@@ -355,8 +355,8 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
         const float d = float(a_q4_0_p16.data[ib].d);
         const uint vui = uint(a_q4_0_p16.data[ib].qs[2*iqs]) | (uint(a_q4_0_p16.data[ib].qs[2*iqs + 1]) << 16);
-        const vec4 v0 = (vec4(unpack8(vui & 0x0F0F0F0F)) - 8.0f) * d;
-        const vec4 v1 = (vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - 8.0f) * d;
+        const vec4 v0 = (unpack8_vec4((vui & 0x0F0F0F0F)) - 8.0f) * d;
+        const vec4 v1 = (unpack8_vec4(((vui >> 4) & 0x0F0F0F0F)) - 8.0f) * d;
 
         store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
         store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
@@ -371,8 +371,8 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
         const vec2 dm = vec2(a_q4_1_p32.data[ib].dm);
         const uint vui = a_q4_1_p32.data[ib].qs[iqs];
-        const vec4 v0 = vec4(unpack8(vui & 0x0F0F0F0F)) * dm.x + dm.y;
-        const vec4 v1 = vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) * dm.x + dm.y;
+        const vec4 v0 = unpack8_vec4((vui & 0x0F0F0F0F)) * dm.x + dm.y;
+        const vec4 v1 = unpack8_vec4(((vui >> 4) & 0x0F0F0F0F)) * dm.x + dm.y;
 
         store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
         store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
@@ -425,9 +425,10 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint iqs = idx & 0x07;
 
         const float d = float(a_q8_0_p16.data[ib].d);
-        const i8vec2 v0 = unpack8(int32_t(a_q8_0_p16.data[ib].qs[2*iqs])).xy; // vec4 used due to #12147
-        const i8vec2 v1 = unpack8(int32_t(a_q8_0_p16.data[ib].qs[2*iqs + 1])).xy;
-        const vec4 v = vec4(v0.x, v0.y, v1.x, v1.y) * d;
+        // signed bytes by bitfieldExtract (sign-extending), not an 8-bit vector: see unpack8_vec4
+        const int w0 = int(a_q8_0_p16.data[ib].qs[2*iqs]);
+        const int w1 = int(a_q8_0_p16.data[ib].qs[2*iqs + 1]);
+        const vec4 v = vec4(bitfieldExtract(w0, 0, 8), bitfieldExtract(w0, 8, 8), bitfieldExtract(w1, 0, 8), bitfieldExtract(w1, 8, 8)) * d;
 
         store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
         store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
@@ -468,7 +469,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint scalesi = iqs / 8;                      // 0..15
         const uint qsshift = ((iqs % 64) / 16) * 2;        // 0,2,4,6
 
-        const vec4 qs = vec4(unpack8((a_q2_k_p32.data[ib].qs[qsi / 2] >> qsshift) & 0x03030303));
+        const vec4 qs = unpack8_vec4(((a_q2_k_p32.data[ib].qs[qsi / 2] >> qsshift) & 0x03030303));
         const uint scales = a_q2_k.data[ib].scales[scalesi];
         const vec2 dm = vec2(a_q2_k.data[ib].dm);
 
@@ -491,12 +492,12 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint halfsplit = ((iqs % 64) / 16);    // 0,1,2,3
         const uint qsshift = halfsplit * 2;          // 0,2,4,6
 
-        const int8_t us = int8_t(((a_q3_k.data[ib].scales[is % 8] >> (4 * int(is / 8))) & 0xF)
+        const int us = int(((a_q3_k.data[ib].scales[is % 8] >> (4 * int(is / 8))) & 0xF)
                                 | (((a_q3_k.data[ib].scales[8 + (is % 4)] >> (2 * int(is / 4))) & 3) << 4));
         const float dl = float(a_q3_k.data[ib].d) * float(us - 32);
 
-        const vec2 qs = vec2(unpack8((uint(a_q3_k_p16.data[ib].qs[qsi / 2]) >> qsshift) & 0x0303).xy);
-        const vec2 hm = vec2(unpack8(((uint(a_q3_k_p16.data[ib].hmask[hmi / 2]) >> (4 * n + halfsplit)) & 0x0101 ^ 0x0101) << 2).xy);
+        const vec2 qs = unpack8_vec4((uint(a_q3_k_p16.data[ib].qs[qsi / 2]) >> qsshift) & 0x0303).xy;
+        const vec2 hm = unpack8_vec4(((uint(a_q3_k_p16.data[ib].hmask[hmi / 2]) >> (4 * n + halfsplit)) & 0x0101 ^ 0x0101) << 2).xy;
 
         store_a(col, k_pair, FLOAT_TYPEV2(dl * (qs.x - hm.x),
                                         dl * (qs.y - hm.y)));
@@ -527,13 +528,13 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint mbidxshift0 = (is < 4) ? scalesoffs : scalesoffs + 4;
         const uint mbidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
 
-        const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
-        const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
+        const uint sc    = uint(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
+        const uint mbyte = uint(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
 
         const float d = loadd.x * sc;
         const float m = -loadd.y * mbyte;
 
-        const vec4 q = vec4(unpack8((a_q4_k_p32.data[ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F));
+        const vec4 q = unpack8_vec4(((a_q4_k_p32.data[ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F));
 
         store_a(col, k_pair, FLOAT_TYPEV2(fma(d, q.x, m), fma(d, q.y, m)));
         store_a(col, k_pair + 1, FLOAT_TYPEV2(fma(d, q.z, m), fma(d, q.w, m)));
@@ -564,15 +565,15 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint mbidxshift0 = (is < 4) ? scalesoffs : scalesoffs + 4;
         const uint mbidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
 
-        const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
-        const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
+        const uint sc    = uint(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
+        const uint mbyte = uint(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
 
         const float d = loadd.x * sc;
         const float m = -loadd.y * mbyte;
 
         const uint qs = (a_q5_k_p32.data[ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F;
         const uint qh = ((a_q5_k_p32.data[ib].qh[qhi / 4] >> (iqs / 16)) & 0x01010101) << 4;
-        const vec4 q = vec4(unpack8(qs | qh));
+        const vec4 q = unpack8_vec4((qs | qh));
 
         store_a(col, k_pair, FLOAT_TYPEV2(fma(d, q.x, m), fma(d, q.y, m)));
         store_a(col, k_pair + 1, FLOAT_TYPEV2(fma(d, q.z, m), fma(d, q.w, m)));
@@ -595,7 +596,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
         const uint ql = (uint(a_q6_k_p16.data[ib].ql[qsi]) >> b) & 0x0F0F;
         const uint qh = (uint(a_q6_k_p16.data[ib].qh[qhi]) >> qhshift) & 0x0303;
-        const vec2 q = (vec2(unpack8(ql | (qh << 4)).xy) - 32) * dscale;
+        const vec2 q = (unpack8_vec4(ql | (qh << 4)).xy - 32) * dscale;
 
         store_a(col, k_pair, FLOAT_TYPEV2(q.x, q.y));
     } else if (MmTypeA == GGML_TYPE_TQ1_0) {
@@ -609,8 +610,8 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         for (uint kk = 0u; kk < 2u; ++kk) {
             const uint e = iqs + kk;
             const uint bidx = tq1_0_byte_of(e);
-            const uint qbyte = uint(bidx < 48u ? a_tq1_0.data[ib].qs[bidx]
-                                               : a_tq1_0.data[ib].qh[bidx - 48u]);
+            const uint qbyte = bidx < 48u ? uint(a_tq1_0.data[ib].qs[bidx])
+                                          : uint(a_tq1_0.data[ib].qh[bidx - 48u]);
             v[kk] = d * (float(tq1_0_trit(qbyte, tq1_0_digit_of(e))) - 1.0);
         }
 
