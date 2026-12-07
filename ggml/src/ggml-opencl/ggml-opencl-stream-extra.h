@@ -2,6 +2,7 @@
 #include "ggml.h"
 #include <algorithm>
 #include <vector>
+#include <unordered_set>
 
 template<class T>
 inline void ggml_opencl_stream_replace_extra(T * stable, T * fresh,
@@ -17,4 +18,13 @@ inline void ggml_opencl_stream_replace_extra(T * stable, T * fresh,
     *fresh = T{};
     in_use.erase(it);
     available.push_back(fresh);
+}
+
+// The tensor header can be copied or rebound. The layout belongs to the extra
+// stored in the buffer context; views inherit it from their allocation owner.
+inline bool ggml_opencl_soa_has_extra(const std::unordered_set<const void *> & extras,
+                                     const ggml_tensor * tensor) {
+    if (!tensor) return false;
+    const ggml_tensor * key = tensor->view_src ? tensor->view_src : tensor;
+    return key->extra && extras.count(key->extra) != 0;
 }

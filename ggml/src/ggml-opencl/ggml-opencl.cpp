@@ -8,6 +8,7 @@
 #endif
 
 #include "ggml-opencl.h"
+#include "ggml-opencl-stream-extra.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -13218,8 +13219,8 @@ struct ggml_backend_opencl_buffer_context {
         }
         temp_tensor_extras_iq4_xs_in_use.clear();
 
-        q8_0_soa_tensors.clear();
-        q4_0_soa_tensors.clear();
+        q8_0_soa_extras.clear();
+        q4_0_soa_extras.clear();
     }
 
     // Pools for extras. Available extras are in `temp_tensor_extras`. Extras
@@ -13278,12 +13279,12 @@ struct ggml_backend_opencl_buffer_context {
     // Two types of tensors get SOA'ed - normal weights and MoE weights.
     // In Q8_0's case, we only have normal weights. If we ever have Q8_0 as MoE
     // weights, they need to be added to this set in `set_tensors`.
-    std::unordered_set<const ggml_tensor *> q8_0_soa_tensors;
+    std::unordered_set<const void *> q8_0_soa_extras;
 
     // Same for q4_0. KV-cache q4_0 tensors are allocated but never pass
     // through set_tensor, so they stay AoS and aren't in this set.
     // In Q4_0's case, in addition to normal weights, we have MoE weights.
-    std::unordered_set<const ggml_tensor *> q4_0_soa_tensors;
+    std::unordered_set<const void *> q4_0_soa_extras;
 
     // The buffer_context is initially created by ggml_backend_buft_alloc_buffer
     // before any tensor is initialized (at the beginning of alloc_tensor_range).
@@ -14403,7 +14404,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             extra->q_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_format_q, &img_desc_q, NULL, &err);
             tensor->extra = extra;
             // MoE tensors are also SOA'ed
-            ctx->q4_0_soa_tensors.insert(tensor);
+            ctx->q4_0_soa_extras.insert(tensor->extra);
 
             return;
         }
@@ -14433,7 +14434,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra = extra;
-        ctx->q4_0_soa_tensors.insert(tensor);
+        ctx->q4_0_soa_extras.insert(tensor->extra);
 
         // transpose the weights and scales
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -15084,7 +15085,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra = extra;
-        ctx->q8_0_soa_tensors.insert(tensor);
+        ctx->q8_0_soa_extras.insert(tensor->extra);
 
         // Generic dp4a MoE path (opt-in GGML_OPENCL_Q8_MOE_DP4A)
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -16005,10 +16006,6 @@ static bool ggml_backend_opencl_stream_upload_supports(ggml_type type) {
 #endif
 }
 
-#ifdef GGML_OPENCL_SOA_Q
-#include "ggml-opencl-stream-extra.h"
-#endif
-
 static bool ggml_backend_opencl_stream_upload(ggml_tensor * tensor, void * allocation_extra,
                                               const void * data, size_t size) {
     if (!tensor || !tensor->buffer || tensor->view_src || !allocation_extra ||
@@ -16044,11 +16041,15 @@ static bool ggml_backend_opencl_stream_upload(ggml_tensor * tensor, void * alloc
                 ctx->temp_tensor_extras_q6_K_in_use, ctx->temp_tensor_extras_q6_K);
             return true;
         case GGML_TYPE_Q8_0:
+            // The stable extra is already registered. Do not retain the recycled wrapper.
+            ctx->q8_0_soa_extras.erase(upload.extra);
             ggml_opencl_stream_replace_extra((ggml_tensor_extra_cl_q8_0 *) tensor->extra,
                 (ggml_tensor_extra_cl_q8_0 *) upload.extra,
                 ctx->temp_tensor_extras_q8_0_in_use, ctx->temp_tensor_extras_q8_0);
             return true;
         case GGML_TYPE_Q4_0:
+            // The stable extra is already registered. Do not retain the recycled wrapper.
+            ctx->q4_0_soa_extras.erase(upload.extra);
             ggml_opencl_stream_replace_extra((ggml_tensor_extra_cl_q4_0 *) tensor->extra,
                 (ggml_tensor_extra_cl_q4_0 *) upload.extra,
                 ctx->temp_tensor_extras_q4_0_in_use, ctx->temp_tensor_extras_q4_0);
@@ -18496,7 +18497,8 @@ static void ggml_cl_get_rows(ggml_backend_t backend, const ggml_tensor * src0, c
 }
 
 // check if a Q8_0 tensor has been SOA'ed in set_tensor
-// we store SOA'ed tensors in a map in set_tensor, check against that map
+// Track the layout by backend metadata identity, not by tensor header address:
+// the scheduler and streamed weights may share the same allocation through aliases.
 static bool ggml_cl_is_q8_0_soa(const ggml_tensor * tensor) {
     if (tensor == nullptr || tensor->type != GGML_TYPE_Q8_0 || tensor->buffer == nullptr) {
         return false;
@@ -18505,12 +18507,12 @@ static bool ggml_cl_is_q8_0_soa(const ggml_tensor * tensor) {
     if (ctx == nullptr) {
         return false;
     }
-    const ggml_tensor * key = tensor->view_src != nullptr ? tensor->view_src : tensor;
-    return ctx->q8_0_soa_tensors.count(key) > 0;
+    return ggml_opencl_soa_has_extra(ctx->q8_0_soa_extras, tensor);
 }
 
 // check if a Q4_0 tensor has been SOA'ed in set_tensor
-// we store SOA'ed tensors in a map in set_tensor, check against that map
+// Track the layout by backend metadata identity, not by tensor header address:
+// the scheduler and streamed weights may share the same allocation through aliases.
 static bool ggml_cl_is_q4_0_soa(const ggml_tensor * tensor) {
     if (tensor == nullptr || tensor->type != GGML_TYPE_Q4_0 || tensor->buffer == nullptr) {
         return false;
@@ -18519,8 +18521,7 @@ static bool ggml_cl_is_q4_0_soa(const ggml_tensor * tensor) {
     if (ctx == nullptr) {
         return false;
     }
-    const ggml_tensor * key = tensor->view_src != nullptr ? tensor->view_src : tensor;
-    return ctx->q4_0_soa_tensors.count(key) > 0;
+    return ggml_opencl_soa_has_extra(ctx->q4_0_soa_extras, tensor);
 }
 
 static void ggml_cl_set_rows(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
