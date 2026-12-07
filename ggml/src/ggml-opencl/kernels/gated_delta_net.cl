@@ -56,6 +56,16 @@ static inline float reduce_add_shmem(float partial, __local float * temp, uint l
 #if GDN_WORKGROUP_REDUCTION
     temp[lane] = partial;
     barrier(CLK_LOCAL_MEM_FENCE);
+#if LANES_PER_COLUMN == 8
+    // Same per-lane XOR tree (4, 2, 1), read from immutable scratch.
+    // Two barriers instead of seven, no vendor shuffle, no fast math.
+    const float p0 = partial + temp[lane ^ 4u];
+    const float p2 = temp[lane ^ 2u] + temp[lane ^ 6u];
+    const float p1 = temp[lane ^ 1u] + temp[lane ^ 5u];
+    const float p3 = temp[lane ^ 3u] + temp[lane ^ 7u];
+    partial = (p0 + p2) + (p1 + p3);
+    barrier(CLK_LOCAL_MEM_FENCE); // all readers done before the next dot product
+#else
     for (uint stride = LANES_PER_COLUMN / 2u; stride > 0u; stride >>= 1u) {
         float other = temp[lane ^ stride];
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -63,6 +73,7 @@ static inline float reduce_add_shmem(float partial, __local float * temp, uint l
         temp[lane] = partial;
         barrier(CLK_LOCAL_MEM_FENCE);
     }
+#endif
     return partial;
 #elif USE_QCOM_SUBGROUP_SHUFFLE
    #pragma unroll
