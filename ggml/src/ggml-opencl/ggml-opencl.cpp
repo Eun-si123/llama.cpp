@@ -36,6 +36,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <inttypes.h>
 #include <string.h>
 
+#include <algorithm>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -14388,6 +14389,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             // Create image for Q
@@ -14427,6 +14429,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra = extra;
@@ -15077,6 +15080,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra = extra;
@@ -15106,6 +15110,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
                 cl_event evt;
                 CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, el, 0, NULL, &evt));
                 CL_CHECK(clWaitForEvents(1, &evt));
+                CL_CHECK(clReleaseEvent(evt));
             }
         }
 #endif
@@ -15368,6 +15373,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             cl_image_format img_format_q = {CL_R, CL_UNSIGNED_INT32};
@@ -15412,6 +15418,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             cl_event tevt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, tk, 3, NULL, gws, lws, 0, NULL, &tevt));
             CL_CHECK(clWaitForEvents(1, &tevt));
+            CL_CHECK(clReleaseEvent(tevt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             extra->q_img = nullptr;
@@ -15444,6 +15451,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra  = extra;
@@ -15574,6 +15582,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             cl_image_format img_format_q = {CL_R, CL_UNSIGNED_INT32};
@@ -15611,6 +15620,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
                     cl_event evt;
                     CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, el, 0, NULL, &evt));
                     CL_CHECK(clWaitForEvents(1, &evt));
+                    CL_CHECK(clReleaseEvent(evt));
                 }
             }
 
@@ -15645,6 +15655,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         extra->size_q  = size_q;
@@ -15769,6 +15780,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             // Create image for ql
@@ -15838,6 +15850,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             extra->size_ql = size_ql;
@@ -15876,6 +15889,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         extra->size_ql = size_ql;
@@ -15975,6 +15989,76 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size, data, 0, NULL, NULL));
 
     GGML_UNUSED(buffer);
+}
+
+// Downstream streaming seam: set_tensor replaces the generic allocation metadata
+// with a quant-specific object. Repeated writes must start from the original
+// allocation metadata, while graph aliases must keep the first quant object's
+// address. All calls are on the graph thread, with no concurrent backend calls.
+static bool ggml_backend_opencl_stream_upload_supports(ggml_type type) {
+    if (!ggml_is_quantized(type)) return true;
+#ifdef GGML_OPENCL_SOA_Q
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+           type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0;
+#else
+    return false;
+#endif
+}
+
+#ifdef GGML_OPENCL_SOA_Q
+#include "ggml-opencl-stream-extra.h"
+#endif
+
+static bool ggml_backend_opencl_stream_upload(ggml_tensor * tensor, void * allocation_extra,
+                                              const void * data, size_t size) {
+    if (!tensor || !tensor->buffer || tensor->view_src || !allocation_extra ||
+        !tensor->extra || !data || size != ggml_nbytes(tensor) ||
+        !ggml_backend_opencl_stream_upload_supports(tensor->type)) return false;
+    auto * buffer = tensor->buffer;
+    auto * dev_ctx = (ggml_backend_opencl_device_context *) buffer->buft->device->context;
+    auto * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
+    CL_CHECK(clFinish(dev_ctx->backend_ctx->queue));
+    if (!ggml_is_quantized(tensor->type) || tensor->extra == allocation_extra) {
+        ggml_backend_opencl_buffer_set_tensor(buffer, tensor, data, 0, size);
+        return true;
+    }
+#ifdef GGML_OPENCL_SOA_Q
+    ggml_tensor upload = *tensor;
+    upload.extra = allocation_extra;
+    ggml_backend_opencl_buffer_set_tensor(buffer, &upload, data, 0, size);
+    CL_CHECK(clFinish(dev_ctx->backend_ctx->queue));
+    switch (tensor->type) {
+        case GGML_TYPE_Q4_K:
+            ggml_opencl_stream_replace_extra((ggml_tensor_extra_cl_q4_K *) tensor->extra,
+                (ggml_tensor_extra_cl_q4_K *) upload.extra,
+                ctx->temp_tensor_extras_q4_K_in_use, ctx->temp_tensor_extras_q4_K);
+            return true;
+        case GGML_TYPE_Q5_K:
+            ggml_opencl_stream_replace_extra((ggml_tensor_extra_cl_q5_K *) tensor->extra,
+                (ggml_tensor_extra_cl_q5_K *) upload.extra,
+                ctx->temp_tensor_extras_q5_K_in_use, ctx->temp_tensor_extras_q5_K);
+            return true;
+        case GGML_TYPE_Q6_K:
+            ggml_opencl_stream_replace_extra((ggml_tensor_extra_cl_q6_K *) tensor->extra,
+                (ggml_tensor_extra_cl_q6_K *) upload.extra,
+                ctx->temp_tensor_extras_q6_K_in_use, ctx->temp_tensor_extras_q6_K);
+            return true;
+        case GGML_TYPE_Q8_0:
+            ggml_opencl_stream_replace_extra((ggml_tensor_extra_cl_q8_0 *) tensor->extra,
+                (ggml_tensor_extra_cl_q8_0 *) upload.extra,
+                ctx->temp_tensor_extras_q8_0_in_use, ctx->temp_tensor_extras_q8_0);
+            return true;
+        case GGML_TYPE_Q4_0:
+            ggml_opencl_stream_replace_extra((ggml_tensor_extra_cl_q4_0 *) tensor->extra,
+                (ggml_tensor_extra_cl_q4_0 *) upload.extra,
+                ctx->temp_tensor_extras_q4_0_in_use, ctx->temp_tensor_extras_q4_0);
+            return true;
+        default: return false;
+    }
+#else
+    GGML_UNUSED(ctx);
+    return false;
+#endif
 }
 
 static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -18041,11 +18125,19 @@ static ggml_backend_dev_t ggml_backend_opencl_reg_device_get(ggml_backend_reg_t 
     GGML_UNUSED(index);
 }
 
+static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t, const char * name) {
+    if (strcmp(name, "ggml_backend_opencl_stream_upload") == 0)
+        return (void *) ggml_backend_opencl_stream_upload;
+    if (strcmp(name, "ggml_backend_opencl_stream_upload_supports") == 0)
+        return (void *) ggml_backend_opencl_stream_upload_supports;
+    return nullptr;
+}
+
 static struct ggml_backend_reg_i ggml_backend_opencl_reg_i = {
     /* .get_name         = */ ggml_backend_opencl_reg_get_name,
     /* .device_count     = */ ggml_backend_opencl_reg_device_count,
     /* .device_get       = */ ggml_backend_opencl_reg_device_get,
-    /* .get_proc_address = */ NULL,
+    /* .get_proc_address = */ ggml_backend_opencl_reg_get_proc_address,
 };
 
 ggml_backend_reg_t ggml_backend_opencl_reg(void) {
