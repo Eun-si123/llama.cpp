@@ -34,6 +34,12 @@
 #define USE_QCOM_SUBGROUP_SHUFFLE 0
 #endif
 
+// Adreno correctness path: do not rely on vendor shuffle lowering or
+// subgroup lane numbering for the two independent dot products.
+#ifndef GDN_WORKGROUP_REDUCTION
+#define GDN_WORKGROUP_REDUCTION 0
+#endif
+
 #define WG_SIZE             (SUBGROUP_SIZE * SUBGROUPS_PER_WG)
 #define LANE_GROUPS_PER_SG  (SUBGROUP_SIZE / LANES_PER_COLUMN)
 #define COLS_PER_SG         (LANE_GROUPS_PER_SG * COLS_PER_LANE_GROUP)
@@ -47,7 +53,18 @@
 // XOR-based parallel sum
 // This does a reduction across groups of LANES_PER_COLUMN
 static inline float reduce_add_shmem(float partial, __local float * temp, uint lane) {
-#if USE_QCOM_SUBGROUP_SHUFFLE
+#if GDN_WORKGROUP_REDUCTION
+    temp[lane] = partial;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint stride = LANES_PER_COLUMN / 2u; stride > 0u; stride >>= 1u) {
+        float other = temp[lane ^ stride];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        partial += other;
+        temp[lane] = partial;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    return partial;
+#elif USE_QCOM_SUBGROUP_SHUFFLE
    #pragma unroll
     for (uint s = LANES_PER_COLUMN / 2u; s > 0u; s >>= 1u) {
         partial += qcom_sub_group_shuffle_xor(partial, s, CLK_SUB_GROUP_SHUFFLE_WIDTH_WAVE_SIZE_QCOM, partial);
@@ -74,10 +91,12 @@ static inline float reduce_add_shmem(float partial, __local float * temp, uint l
 
 // force compiler to optimize kernel for a specific fixed work-group size
 __attribute__((reqd_work_group_size(WG_SIZE, 1, 1)))
+#if !GDN_WORKGROUP_REDUCTION
 #ifdef INTEL_GPU
 REQD_SUBGROUP_SIZE_32
 #elif defined (ADRENO_GPU)
 REQD_SUBGROUP_SIZE_64
+#endif
 #endif
 kernel void kernel_gated_delta_net(
         global const char * q_buf,     ulong off_q,
@@ -92,6 +111,7 @@ kernel void kernel_gated_delta_net(
         uint  n_seqs,
         uint  s_off,
         uint  sq1, uint sq2, uint sq3,
+        uint  sk1, uint sk2, uint sk3,
         uint  sv1, uint sv2, uint sv3,
         uint  sb1, uint sb2, uint sb3,
         uint  H_k,
@@ -111,8 +131,14 @@ kernel void kernel_gated_delta_net(
     const uint seq_id      = get_group_id(1);
     const uint tid         = (uint)get_local_id(0);
 
-    const uint sg_id       = get_sub_group_id(); // subgroup id
-    const uint sg_lid      = get_sub_group_local_id(); // subgroup lane id
+    #if GDN_WORKGROUP_REDUCTION
+    // All work-items reach all barriers; SUBGROUPS_PER_WG is one.
+    const uint sg_id = 0;
+    const uint sg_lid = tid;
+#else
+    const uint sg_id       = get_sub_group_id();
+    const uint sg_lid      = get_sub_group_local_id();
+#endif
 
     const uint lane        = sg_lid % LANES_PER_COLUMN;
     const uint lane_group  = sg_lid / LANES_PER_COLUMN;
@@ -126,6 +152,7 @@ kernel void kernel_gated_delta_net(
     // input state holds s0 only [S_v, S_v, H, n_seqs]: per-seq stride is H*D.
     const uint state_base = (seq_id * H_v + head_id) * state_size;
     const uint q_off_base  = iq3 * sq3 + iq1 * sq1;
+    const uint k_off_base  = iq3 * sk3 + iq1 * sk1;
     const uint v_off_base  = seq_id * sv3 + head_id * sv1;
     const uint gb_off_base = seq_id * sb3 + head_id * sb1;
     const uint state_out_base      = (seq_id * H_v + head_id) * state_size;
@@ -150,7 +177,7 @@ kernel void kernel_gated_delta_net(
 
     for (uint t = 0; t < n_tokens; t++) {
         const uint  q_off    = q_off_base + t * sq2;
-        const uint  k_off    = q_off;
+        const uint  k_off    = k_off_base + t * sk2;
         const uint  v_off    = v_off_base + t * sv2;
         const uint  gb_off   = gb_off_base + t * sb2;
         const float beta_val = data_beta[gb_off];

@@ -4992,19 +4992,24 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             GGML_ASSERT((S_V % lanes_per_column) == 0);
             GGML_ASSERT((sg_size % lanes_per_column) == 0);
 
+            const bool conservative = backend_ctx->gpu_family == GPU_FAMILY::ADRENO;
             const bool is_partial_reduce = (lanes_per_column != 1) && (lanes_per_column < sg_size);
             int use_qcom_shuffle = 0;
-            if (is_partial_reduce) {
+            if (is_partial_reduce && !conservative) {
                 if (backend_ctx->has_qcom_subgroup_shuffle) {
                     use_qcom_shuffle = 1;
                 }
             }
             for (int kda = 0; kda < 2; kda++) {
                 for (int tgpp = 0; tgpp < 2; tgpp++) {
-                    const int cpl = (tgpp == 0) ? 1 : 4;
+                    const int cpl = (tgpp == 0 || conservative) ? 1 : 4;
                     const int spw  = (tgpp == 0) ? 1 : 1;
 
-                    std::string opts = compile_opts;
+                    // Strict FP32 and shared memory reductions for Adreno GDN. Other
+                    // ops retain their original fast-math options.
+                    std::string opts = conservative ? "-cl-std=" + opencl_c_std : compile_opts;
+                    if (conservative && backend_ctx->adreno_use_large_buffer) opts += " -qcom-enable-large-buffer";
+                    opts += " -DGDN_WORKGROUP_REDUCTION=" + std::to_string(int(conservative));
                     opts += " -DS_V=" + std::to_string(S_V);
                     opts += " -DKDA=" + std::to_string(kda);
                     opts += " -DSUBGROUP_SIZE=" + std::to_string(sg_size);
@@ -40093,7 +40098,7 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     // for S_v=128.
     // Empirically found that when spw=1, we get the best performance for both tg and pp
     const int tgpp = (n_tokens == 1) ? 0 : 1;
-    const int cpl  = (tgpp == 0) ? 1 : 4;
+    const int cpl  = (tgpp == 0 || backend_ctx->gpu_family == GPU_FAMILY::ADRENO) ? 1 : 4;
     // spw needs adjustment when S_v != 128
     const int spw  = (tgpp == 0) ? 1 : 1;
 
@@ -40105,6 +40110,9 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     const cl_uint sq1 = (cl_uint)(src_q->nb[1]    / sizeof(float));
     const cl_uint sq2 = (cl_uint)(src_q->nb[2]    / sizeof(float));
     const cl_uint sq3 = (cl_uint)(src_q->nb[3]    / sizeof(float));
+    const cl_uint sk1 = (cl_uint)(src_k->nb[1] / sizeof(float));
+    const cl_uint sk2 = (cl_uint)(src_k->nb[2] / sizeof(float));
+    const cl_uint sk3 = (cl_uint)(src_k->nb[3] / sizeof(float));
     const cl_uint sv1 = (cl_uint)(src_v->nb[1]    / sizeof(float));
     const cl_uint sv2 = (cl_uint)(src_v->nb[2]    / sizeof(float));
     const cl_uint sv3 = (cl_uint)(src_v->nb[3]    / sizeof(float));
@@ -40155,6 +40163,9 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq1));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq2));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq3));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk1));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk2));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk3));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sv1));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sv2));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sv3));
