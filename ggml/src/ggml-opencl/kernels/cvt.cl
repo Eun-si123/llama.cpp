@@ -1041,7 +1041,7 @@ kernel void kernel_convert_block_q4_k_trans4_ns(
     }
 
     uint ne00_blk = ne00 / QK_K;
-    uint src_blk_offset = i00 + i01 * ne00_blk + i02 * ne00_blk * ne01;
+    uint src_blk_offset = i00 + i01 * ne00_blk + (i02 - get_global_offset(2)) * ne00_blk * ne01;
     uint dst_blk_offset = i01 + i00 * ne01     + i02 * ne00_blk * ne01;
 
     __global struct block_q4_K * b = src0 + src_blk_offset;
@@ -1204,7 +1204,7 @@ kernel void kernel_convert_block_q5_k_trans4_ns(
     }
 
     uint ne00_blk = ne00 / QK_K;
-    uint src_blk_offset = i00 + i01 * ne00_blk + i02 * ne00_blk * ne01;
+    uint src_blk_offset = i00 + i01 * ne00_blk + (i02 - get_global_offset(2)) * ne00_blk * ne01;
     uint dst_blk_offset = i01 + i00 * ne01     + i02 * ne00_blk * ne01;
 
     __global struct block_q5_K * b = src0 + src_blk_offset;
@@ -1323,7 +1323,7 @@ kernel void kernel_convert_block_q6_k_trans4_ns(
 
     uint ne00_blk = ne00 / QK_K;
 
-    uint src_blk_offset = i00 + i01 * ne00_blk + i02 * ne00_blk * ne01;
+    uint src_blk_offset = i00 + i01 * ne00_blk + (i02 - get_global_offset(2)) * ne00_blk * ne01;
     uint dst_blk_offset = i01 + i00 * ne01     + i02 * ne00_blk * ne01;
 
     __global struct block_q6_K * b = src0 + src_blk_offset;

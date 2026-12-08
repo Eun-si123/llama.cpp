@@ -18175,7 +18175,71 @@ static bool ggml_backend_opencl_moe_probe_read(const ggml_tensor * t, int compon
 #endif
 }
 
+// Experimental single-expert refill into an initialized synthetic SoA tensor.
+ // The destination expert index is the global offset in dimension 2. The
+ // conversion kernel reads source expert zero, writes only that destination
+ // expert's range in each existing SoA plane, and leaves all metadata stable.
+ // Caller must serialize with graph execution. No production caller yet.
+static bool ggml_backend_opencl_moe_probe_refill(ggml_tensor * t, int expert, const void * data, size_t size) {
+#if defined(GGML_OPENCL_SOA_Q) && defined(GGML_OPENCL_USE_ADRENO_KERNELS)
+    if (!t || !t->buffer || !t->extra || !data || !size ||
+        strcmp(t->name, "as.bmoe.s22.moe.diagnostic") != 0 ||
+        expert < 0 || expert >= t->ne[2] || t->ne[3] != 1 ||
+        t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[0] > INT32_MAX || t->ne[1] > INT32_MAX ||
+        !ggml_is_contiguous(t) || size != t->nb[2]) return false;
+    auto * dev_ctx = (ggml_backend_opencl_device_context *) t->buffer->buft->device->context;
+    auto * ctx = dev_ctx->backend_ctx;
+    if (!ctx || !getenv("BMOE_S22_MOE_DIAGNOSTIC") || !use_adreno_moe_kernels(ctx,t)) return false;
+    cl_kernel kernel = nullptr;
+    cl_mem parts[5] = {};
+    int n = 0;
+    if (t->type == GGML_TYPE_Q4_K) {
+        auto * e = (ggml_tensor_extra_cl_q4_K *)t->extra;
+        kernel=ctx->kernel_convert_block_q4_k_trans4_ns;
+        parts[0]=e->q; parts[1]=e->d; parts[2]=e->dm; parts[3]=e->s; n=4;
+    } else if (t->type == GGML_TYPE_Q5_K) {
+        auto * e = (ggml_tensor_extra_cl_q5_K *)t->extra;
+        // Extra expanded-scale buffers would go stale on an in-place refill.
+        if(e->scale || e->min) return false;
+        kernel=ctx->kernel_convert_block_q5_k_trans4_ns;
+        parts[0]=e->q; parts[1]=e->qh; parts[2]=e->d; parts[3]=e->dm; parts[4]=e->s; n=5;
+    } else if (t->type == GGML_TYPE_Q6_K) {
+        auto * e = (ggml_tensor_extra_cl_q6_K *)t->extra;
+        kernel=ctx->kernel_convert_block_q6_k_trans4_ns;
+        parts[0]=e->ql; parts[1]=e->qh; parts[2]=e->d; parts[3]=e->s; n=4;
+    } else return false;
+    if (!kernel) return false;
+    // The conversion uses 32-bit word offsets. Conservatively bound the
+    // whole logical tensor to 1 GiB (the measured A730 allocation limit).
+    if (ggml_nbytes(t) > size_t(1) * 1024 * 1024 * 1024) return false;
+    for(int i=0;i<n;++i) if(!parts[i]) return false;
+    cl_mem src = ggml_cl_create_temp_upload_buffer(ctx->context,ctx->queue,size,data,t->name);
+    if (!src) return false;
+    const cl_uint k=(cl_uint)t->ne[0], m=(cl_uint)t->ne[1];
+    const cl_uchar lo=15,hi=240;
+    cl_int rc=clSetKernelArg(kernel,0,sizeof(src),&src);
+    int arg=1;
+    for(int i=0;i<n && rc==CL_SUCCESS;++i) rc=clSetKernelArg(kernel,arg++,sizeof(cl_mem),&parts[i]);
+    if(rc==CL_SUCCESS) rc=clSetKernelArg(kernel,arg++,sizeof(k),&k);
+    if(rc==CL_SUCCESS) rc=clSetKernelArg(kernel,arg++,sizeof(m),&m);
+    if(rc==CL_SUCCESS) rc=clSetKernelArg(kernel,arg++,sizeof(lo),&lo);
+    if(rc==CL_SUCCESS) rc=clSetKernelArg(kernel,arg++,sizeof(hi),&hi);
+    const size_t offset[]={0,0,(size_t)expert};
+    const size_t global[]={((size_t)m+63)/64*64,(size_t)k/256,1};
+    const size_t local[]={64,1,1};
+    if(rc==CL_SUCCESS) rc=clEnqueueNDRangeKernel(ctx->queue,kernel,3,offset,global,local,0,nullptr,nullptr);
+    if(rc==CL_SUCCESS) rc=clFinish(ctx->queue);
+    clReleaseMemObject(src);
+    return rc==CL_SUCCESS;
+#else
+    GGML_UNUSED(t); GGML_UNUSED(expert); GGML_UNUSED(data); GGML_UNUSED(size);
+    return false;
+#endif
+}
+
 static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t, const char * name) {
+    if (strcmp(name, "ggml_backend_opencl_moe_probe_refill") == 0)
+        return (void *) ggml_backend_opencl_moe_probe_refill;
     if (strcmp(name, "ggml_backend_opencl_moe_probe_read") == 0)
         return (void *) ggml_backend_opencl_moe_probe_read;
     if (strcmp(name, "ggml_backend_opencl_stream_upload") == 0)
