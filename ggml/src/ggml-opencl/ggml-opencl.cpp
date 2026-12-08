@@ -11625,7 +11625,28 @@ static bool ggml_cl_iq2_xxs_use_noshuffle(const ggml_backend_opencl_context * ba
 #endif
 }
 
+// A model expert is eligible only while bound to an explicitly prepared
+// arena allocation. Neither its name nor a process-wide flag is sufficient.
+static thread_local const ggml_tensor * s22_moe_preparing = nullptr;
+static bool s22_moe_stream_owned(const ggml_backend_opencl_context *, const ggml_tensor *);
+static bool s22_moe_stream_shape(const ggml_backend_opencl_context * ctx, const ggml_tensor * t) {
+    return ctx && t && ctx->gpu_family == GPU_FAMILY::ADRENO &&
+        ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
+        ctx->driver_version.find("commit #0c393b63cf") != std::string::npos &&
+        ctx->driver_version.find("Compiler E031.38.11.14") != std::string::npos &&
+        !adreno_e17_compiler_quirks(ctx) &&
+        (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K) &&
+        t->ne[0] > 0 && t->ne[1] > 0 && t->ne[2] > 1 && t->ne[3] == 1 &&
+        t->ne[0] % 256 == 0 && t->ne[1] % 64 == 0 &&
+        ggml_is_contiguous(t) && !t->view_src;
+}
+
 inline bool use_adreno_moe_kernels(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor) {
+    if (s22_moe_stream_shape(backend_ctx, tensor) &&
+        (s22_moe_preparing == tensor || s22_moe_stream_owned(backend_ctx, tensor))) {
+        return true;
+    }
+
     // Diagnostic-only opt-in: exact synthetic name, A7X, and the three
     // K-quants whose portable repack/restore was changed. Never enables
     // real model experts; existing production exclusion remains below.
@@ -13240,6 +13261,7 @@ struct ggml_backend_opencl_buffer_context {
 
         q8_0_soa_extras.clear();
         q4_0_soa_extras.clear();
+        s22_moe_stream_extras.clear();
     }
 
     // Pools for extras. Available extras are in `temp_tensor_extras`. Extras
@@ -13304,6 +13326,7 @@ struct ggml_backend_opencl_buffer_context {
     // through set_tensor, so they stay AoS and aren't in this set.
     // In Q4_0's case, in addition to normal weights, we have MoE weights.
     std::unordered_set<const void *> q4_0_soa_extras;
+    std::unordered_set<const void *> s22_moe_stream_extras;
 
     // The buffer_context is initially created by ggml_backend_buft_alloc_buffer
     // before any tensor is initialized (at the beginning of alloc_tensor_range).
@@ -13370,6 +13393,17 @@ static enum ggml_status ggml_backend_opencl_buffer_init_tensor(ggml_backend_buff
         }
     }
     return GGML_STATUS_SUCCESS;
+}
+
+static bool s22_moe_stream_owned(const ggml_backend_opencl_context * backend, const ggml_tensor * t) {
+    if (!backend || !t || !t->buffer || !t->extra) return false;
+    auto * dev=t->buffer->buft->device;
+    const auto reg=dev?ggml_backend_dev_backend_reg(dev):nullptr;
+    if (!reg || std::strcmp(ggml_backend_reg_name(reg), "OpenCL") != 0) return false;
+    auto * dc=(ggml_backend_opencl_device_context *)dev->context;
+    if (dc->backend_ctx != backend) return false;
+    auto * bc=(ggml_backend_opencl_buffer_context *)t->buffer->context;
+    return bc->s22_moe_stream_extras.count(t->extra) != 0;
 }
 
 // Allocate a temporary upload buffer of `nbytes` and populate it with `data`
@@ -18175,15 +18209,54 @@ static bool ggml_backend_opencl_moe_probe_read(const ggml_tensor * t, int compon
 #endif
 }
 
-// Experimental single-expert refill into an initialized synthetic SoA tensor.
- // The destination expert index is the global offset in dimension 2. The
- // conversion kernel reads source expert zero, writes only that destination
- // expert's range in each existing SoA plane, and leaves all metadata stable.
- // Caller must serialize with graph execution. No production caller yet.
+// Explicit arena preparation is restricted to the tested device/compiler.
+static bool ggml_backend_opencl_moe_stream_supports(ggml_backend_dev_t dev,const ggml_tensor * t) {
+#if defined(GGML_OPENCL_SOA_Q) && defined(GGML_OPENCL_USE_ADRENO_KERNELS)
+    const auto reg=dev?ggml_backend_dev_backend_reg(dev):nullptr;
+    if (!reg || !t || std::strcmp(ggml_backend_reg_name(reg),"OpenCL")!=0) return false;
+    const char * expanded=getenv("GGML_OPENCL_Q5K_MOE_DP4A");
+    if (t->type==GGML_TYPE_Q5_K && expanded && atoi(expanded)!=0) return false;
+    auto * dc=(ggml_backend_opencl_device_context *)dev->context;
+    if (dc->device_version.find("Adreno(TM) 730") == std::string::npos) return false;
+    return s22_moe_stream_shape(dc->backend_ctx,t) &&
+        ggml_nbytes(t) <= size_t(512)*1024*1024 &&
+        ggml_nelements(t)/8 <= 134217728;
+#else
+    GGML_UNUSED(dev);GGML_UNUSED(t);return false;
+#endif
+}
+
+static bool ggml_backend_opencl_moe_stream_prepare(ggml_tensor * t,const void * data,size_t size) {
+#if defined(GGML_OPENCL_SOA_Q) && defined(GGML_OPENCL_USE_ADRENO_KERNELS)
+    if(!t || !t->buffer || !t->extra || !data || size != ggml_nbytes(t) ||
+       std::strncmp(t->name,"arena.s",7)!=0 ||
+       !ggml_backend_opencl_moe_stream_supports(t->buffer->buft->device,t)) return false;
+    auto * bc=(ggml_backend_opencl_buffer_context *)t->buffer->context;
+    if (std::find(bc->temp_tensor_extras_in_use.begin(),bc->temp_tensor_extras_in_use.end(),t->extra)
+        ==bc->temp_tensor_extras_in_use.end()) return false;
+    struct Guard {
+        explicit Guard(const ggml_tensor * t) { s22_moe_preparing=t; }
+        ~Guard() { s22_moe_preparing=nullptr; }
+    } guard(t);
+    void * allocation_extra=t->extra;
+    if(!ggml_backend_opencl_stream_upload(t,allocation_extra,data,size) || t->extra==allocation_extra) return false;
+    if(t->type==GGML_TYPE_Q5_K) {
+        auto * e=(ggml_tensor_extra_cl_q5_K *)t->extra;
+        if(e->scale || e->min) return false;
+    }
+    bc->s22_moe_stream_extras.insert(t->extra);
+    return true;
+#else
+    GGML_UNUSED(t);GGML_UNUSED(data);GGML_UNUSED(size);return false;
+#endif
+}
+
+// Single or indexed refill into an initialized SoA tensor. Only the
+// synthetic probe and explicitly prepared arena buffers are accepted.
+// Caller serializes the queue with graph execution.
 static bool ggml_backend_opencl_moe_probe_refill_impl(ggml_tensor * t, int expert, const uint32_t * ids, size_t count, const void * data, size_t size) {
 #if defined(GGML_OPENCL_SOA_Q) && defined(GGML_OPENCL_USE_ADRENO_KERNELS)
     if (!t || !t->buffer || !t->extra || !data || !size ||
-        strcmp(t->name, "as.bmoe.s22.moe.diagnostic") != 0 ||
         t->ne[2] <= 0 || t->ne[2] > INT32_MAX || t->ne[3] != 1 ||
         t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[0] > INT32_MAX || t->ne[1] > INT32_MAX ||
         !ggml_is_contiguous(t) || !count || count > (size_t)t->ne[2] ||
@@ -18195,9 +18268,15 @@ static bool ggml_backend_opencl_moe_probe_refill_impl(ggml_tensor * t, int exper
         for(size_t i=0;i<count;++i)
             if(ids[i] >= (uint32_t)t->ne[2] || !seen.insert(ids[i]).second) return false;
     }
-    auto * dev_ctx = (ggml_backend_opencl_device_context *) t->buffer->buft->device->context;
+    auto * dev=t->buffer->buft->device;
+    const auto reg=dev?ggml_backend_dev_backend_reg(dev):nullptr;
+    if(!reg || std::strcmp(ggml_backend_reg_name(reg),"OpenCL")!=0)return false;
+    auto * dev_ctx = (ggml_backend_opencl_device_context *) dev->context;
     auto * ctx = dev_ctx->backend_ctx;
-    if (!ctx || !getenv("BMOE_S22_MOE_DIAGNOSTIC") || !use_adreno_moe_kernels(ctx,t)) return false;
+    const char * probe=getenv("BMOE_S22_MOE_DIAGNOSTIC");
+    const bool synthetic=probe && std::strcmp(probe,"1")==0 &&
+                         std::strcmp(t->name,"as.bmoe.s22.moe.diagnostic")==0;
+    if (!ctx || (!synthetic && !s22_moe_stream_owned(ctx,t)) || !use_adreno_moe_kernels(ctx,t)) return false;
     cl_kernel kernel = nullptr;
     cl_mem parts[5] = {};
     int n = 0;
@@ -18273,6 +18352,12 @@ static bool ggml_backend_opencl_moe_probe_batch(ggml_tensor * t,const uint32_t *
 }
 
 static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t, const char * name) {
+    if (strcmp(name, "ggml_backend_opencl_moe_stream_supports") == 0)
+        return (void *) ggml_backend_opencl_moe_stream_supports;
+    if (strcmp(name, "ggml_backend_opencl_moe_stream_prepare") == 0)
+        return (void *) ggml_backend_opencl_moe_stream_prepare;
+    if (strcmp(name, "ggml_backend_opencl_moe_stream_batch") == 0)
+        return (void *) ggml_backend_opencl_moe_probe_batch;
     if (strcmp(name, "ggml_backend_opencl_moe_probe_batch") == 0)
         return (void *) ggml_backend_opencl_moe_probe_batch;
     if (strcmp(name, "ggml_backend_opencl_moe_probe_refill") == 0)
@@ -37400,7 +37485,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
 
                     // Reorder router if called from test-backend-ops or when new router is generated.
                     // Otherwise reuse the reordered result from previous mul_mat_id call.
-                    if ((strstr(src0->name, "as") != NULL) || backend_ctx->toggle_reorder) {
+                    if (s22_moe_stream_owned(backend_ctx,src0) || (strstr(src0->name, "as") != NULL) || backend_ctx->toggle_reorder) {
                         moe_router_reoerder(backend, src2, ne20);
                         backend_ctx->toggle_reorder = false;
                     }
@@ -37659,7 +37744,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
 
                     // Reorder router if called from test-backend-ops or when new router is generated.
                     // Otherwise reuse the reordered result from previous mul_mat_id call.
-                    if ((strstr(src0->name, "as") != NULL) || backend_ctx->toggle_reorder) {
+                    if (s22_moe_stream_owned(backend_ctx,src0) || (strstr(src0->name, "as") != NULL) || backend_ctx->toggle_reorder) {
                         moe_router_reoerder(backend, src2, ne20);
                         backend_ctx->toggle_reorder = false;
                     }
@@ -37921,7 +38006,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
 
                     // Reorder router if called from test-backend-ops or when new router is generated.
                     // Otherwise reuse the reordered result from previous mul_mat_id call.
-                    if ((strstr(src0->name, "as") != NULL) || backend_ctx->toggle_reorder) {
+                    if (s22_moe_stream_owned(backend_ctx,src0) || (strstr(src0->name, "as") != NULL) || backend_ctx->toggle_reorder) {
                         moe_router_reoerder(backend, src2, ne20);
                         backend_ctx->toggle_reorder = false;
                     }
