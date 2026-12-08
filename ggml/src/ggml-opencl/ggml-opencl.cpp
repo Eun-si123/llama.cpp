@@ -11626,6 +11626,20 @@ static bool ggml_cl_iq2_xxs_use_noshuffle(const ggml_backend_opencl_context * ba
 }
 
 inline bool use_adreno_moe_kernels(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor) {
+    // Diagnostic-only opt-in: exact synthetic name, A7X, and the three
+    // K-quants whose portable repack/restore was changed. Never enables
+    // real model experts; existing production exclusion remains below.
+    const char * probe = getenv("BMOE_S22_MOE_DIAGNOSTIC");
+    if (backend_ctx && backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
+        backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
+        probe && strcmp(probe, "1") == 0 &&
+        strcmp(tensor->name, "as.bmoe.s22.moe.diagnostic") == 0 &&
+        (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q5_K ||
+         tensor->type == GGML_TYPE_Q6_K) &&
+        tensor->ne[0] % 256 == 0 && tensor->ne[1] % 64 == 0 &&
+        !adreno_e17_compiler_quirks(backend_ctx)) {
+        return true;
+    }
     // The moe weight repack kernels *_trans4_ns alias a private ushort8 through a uchar*.
     // Certain compilers (found with some A7x and A6x) miscompiles this, corrupting the weights.
     // So, exclude A6x and A7x from using Adreno MoE kernels for now.
