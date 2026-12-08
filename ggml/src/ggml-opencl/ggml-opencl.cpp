@@ -18180,13 +18180,21 @@ static bool ggml_backend_opencl_moe_probe_read(const ggml_tensor * t, int compon
  // conversion kernel reads source expert zero, writes only that destination
  // expert's range in each existing SoA plane, and leaves all metadata stable.
  // Caller must serialize with graph execution. No production caller yet.
-static bool ggml_backend_opencl_moe_probe_refill(ggml_tensor * t, int expert, const void * data, size_t size) {
+static bool ggml_backend_opencl_moe_probe_refill_impl(ggml_tensor * t, int expert, const uint32_t * ids, size_t count, const void * data, size_t size) {
 #if defined(GGML_OPENCL_SOA_Q) && defined(GGML_OPENCL_USE_ADRENO_KERNELS)
     if (!t || !t->buffer || !t->extra || !data || !size ||
         strcmp(t->name, "as.bmoe.s22.moe.diagnostic") != 0 ||
-        expert < 0 || expert >= t->ne[2] || t->ne[3] != 1 ||
+        t->ne[2] <= 0 || t->ne[2] > INT32_MAX || t->ne[3] != 1 ||
         t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[0] > INT32_MAX || t->ne[1] > INT32_MAX ||
-        !ggml_is_contiguous(t) || size != t->nb[2]) return false;
+        !ggml_is_contiguous(t) || !count || count > (size_t)t->ne[2] ||
+        !t->nb[2] || size / t->nb[2] != count || size % t->nb[2]) return false;
+    if (!ids && (count != 1 || expert < 0 || expert >= t->ne[2])) return false;
+    if (ids) {
+        // Validate before touching GPU memory. Duplicates would race writes.
+        std::unordered_set<uint32_t> seen;
+        for(size_t i=0;i<count;++i)
+            if(ids[i] >= (uint32_t)t->ne[2] || !seen.insert(ids[i]).second) return false;
+    }
     auto * dev_ctx = (ggml_backend_opencl_device_context *) t->buffer->buft->device->context;
     auto * ctx = dev_ctx->backend_ctx;
     if (!ctx || !getenv("BMOE_S22_MOE_DIAGNOSTIC") || !use_adreno_moe_kernels(ctx,t)) return false;
@@ -18213,31 +18221,60 @@ static bool ggml_backend_opencl_moe_probe_refill(ggml_tensor * t, int expert, co
     // whole logical tensor to 1 GiB (the measured A730 allocation limit).
     if (ggml_nbytes(t) > size_t(1) * 1024 * 1024 * 1024) return false;
     for(int i=0;i<n;++i) if(!parts[i]) return false;
+    // Keep the already validated single/full path unchanged. Create an
+    // indexed kernel only in this isolated diagnostic.
+    cl_int rc=CL_SUCCESS;
+    cl_kernel indexed=nullptr;
+    cl_mem mapping=nullptr;
+    if(ids) {
+        const char * name=t->type==GGML_TYPE_Q4_K ? "kernel_convert_block_q4_k_trans4_ns_indexed" :
+                           t->type==GGML_TYPE_Q5_K ? "kernel_convert_block_q5_k_trans4_ns_indexed" :
+                                                   "kernel_convert_block_q6_k_trans4_ns_indexed";
+        indexed=clCreateKernel(ctx->program_cvt,name,&rc);
+        if(rc!=CL_SUCCESS || !indexed) return false;
+        kernel=indexed;
+        mapping=clCreateBuffer(ctx->context,CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,
+                               count*sizeof(uint32_t),const_cast<uint32_t *>(ids),&rc);
+        if(rc!=CL_SUCCESS || !mapping){clReleaseKernel(indexed);return false;}
+    }
     cl_mem src = ggml_cl_create_temp_upload_buffer(ctx->context,ctx->queue,size,data,t->name);
-    if (!src) return false;
+    if (!src) { if(mapping)clReleaseMemObject(mapping);if(indexed)clReleaseKernel(indexed);return false; }
     const cl_uint k=(cl_uint)t->ne[0], m=(cl_uint)t->ne[1];
     const cl_uchar lo=15,hi=240;
-    cl_int rc=clSetKernelArg(kernel,0,sizeof(src),&src);
+    rc=clSetKernelArg(kernel,0,sizeof(src),&src);
     int arg=1;
     for(int i=0;i<n && rc==CL_SUCCESS;++i) rc=clSetKernelArg(kernel,arg++,sizeof(cl_mem),&parts[i]);
     if(rc==CL_SUCCESS) rc=clSetKernelArg(kernel,arg++,sizeof(k),&k);
     if(rc==CL_SUCCESS) rc=clSetKernelArg(kernel,arg++,sizeof(m),&m);
     if(rc==CL_SUCCESS) rc=clSetKernelArg(kernel,arg++,sizeof(lo),&lo);
     if(rc==CL_SUCCESS) rc=clSetKernelArg(kernel,arg++,sizeof(hi),&hi);
-    const size_t offset[]={0,0,(size_t)expert};
-    const size_t global[]={((size_t)m+63)/64*64,(size_t)k/256,1};
+    if(ids && rc==CL_SUCCESS) rc=clSetKernelArg(kernel,arg++,sizeof(mapping),&mapping);
+    const size_t offset[]={0,0,ids?0:(size_t)expert};
+    const size_t global[]={((size_t)m+63)/64*64,(size_t)k/256,count};
     const size_t local[]={64,1,1};
     if(rc==CL_SUCCESS) rc=clEnqueueNDRangeKernel(ctx->queue,kernel,3,offset,global,local,0,nullptr,nullptr);
     if(rc==CL_SUCCESS) rc=clFinish(ctx->queue);
     clReleaseMemObject(src);
+    if(mapping)clReleaseMemObject(mapping);
+    if(indexed)clReleaseKernel(indexed);
     return rc==CL_SUCCESS;
 #else
-    GGML_UNUSED(t); GGML_UNUSED(expert); GGML_UNUSED(data); GGML_UNUSED(size);
+    GGML_UNUSED(t); GGML_UNUSED(expert); GGML_UNUSED(ids); GGML_UNUSED(count); GGML_UNUSED(data); GGML_UNUSED(size);
     return false;
 #endif
 }
 
+
+static bool ggml_backend_opencl_moe_probe_refill(ggml_tensor * t, int expert, const void * data, size_t size) {
+    return ggml_backend_opencl_moe_probe_refill_impl(t,expert,nullptr,1,data,size);
+}
+static bool ggml_backend_opencl_moe_probe_batch(ggml_tensor * t,const uint32_t * ids,size_t count,const void * data,size_t size) {
+    return ids && ggml_backend_opencl_moe_probe_refill_impl(t,0,ids,count,data,size);
+}
+
 static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t, const char * name) {
+    if (strcmp(name, "ggml_backend_opencl_moe_probe_batch") == 0)
+        return (void *) ggml_backend_opencl_moe_probe_batch;
     if (strcmp(name, "ggml_backend_opencl_moe_probe_refill") == 0)
         return (void *) ggml_backend_opencl_moe_probe_refill;
     if (strcmp(name, "ggml_backend_opencl_moe_probe_read") == 0)

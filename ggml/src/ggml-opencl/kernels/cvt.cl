@@ -1065,6 +1065,53 @@ kernel void kernel_convert_block_q4_k_trans4_ns(
     }
 }
 
+// Compact input batch mapped to distinct destination expert IDs.
+kernel void kernel_convert_block_q4_k_trans4_ns_indexed(
+    __global struct block_q4_K * src0,
+    __global uint  * dst_q,
+    __global half  * dst_d,
+    __global half  * dst_dm,
+    __global uchar * dst_s,
+    uint ne00,
+    uint ne01,
+    uchar mask_0F,
+    uchar mask_F0,
+    __global const uint * expert_ids
+) {
+    uint i00 = get_global_id(1);
+    uint i01 = get_global_id(0);
+    uint src_expert = get_global_id(2);
+    uint i02 = expert_ids[src_expert];
+
+    if (i01 >= ne01) {
+        return;
+    }
+
+    uint ne00_blk = ne00 / QK_K;
+    uint src_blk_offset = i00 + i01 * ne00_blk + src_expert * ne00_blk * ne01;
+    uint dst_blk_offset = i01 + i00 * ne01     + i02 * ne00_blk * ne01;
+
+    __global struct block_q4_K * b = src0 + src_blk_offset;
+
+    dst_d [dst_blk_offset] = b->d;
+    dst_dm[dst_blk_offset] = b->dm;
+
+    uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
+    for (int group = 0; group < 4; ++group) {
+        for (int word = 0; word < 4; ++word) {
+            __global const uchar * q = b->q + group*32 + word*8;
+            dst_q[base + (group*8 + word)*ne01] = trans4_pack_word(q, 0, mask_0F, mask_F0);
+            dst_q[base + (group*8 + word + 4)*ne01] = trans4_pack_word(q, 1, mask_0F, mask_F0);
+        }
+    }
+
+    __global uchar * s_dst = dst_s + (i02 * ne01 + i01) * ne00_blk * K_SCALE_SIZE + i00 * K_SCALE_SIZE;
+    #pragma unroll
+    for (int i = 0; i < K_SCALE_SIZE; ++i) {
+        s_dst[i] = b->s[i];
+    }
+}
+
 kernel void kernel_restore_block_q4_k_trans4_ns(
     __global uint  * src_q,
     __global half  * src_d,
@@ -1240,6 +1287,66 @@ kernel void kernel_convert_block_q5_k_trans4_ns(
     }
 }
 
+// Compact input batch mapped to distinct destination expert IDs.
+kernel void kernel_convert_block_q5_k_trans4_ns_indexed(
+    __global struct block_q5_K * src0,
+    __global uint  * dst_qs,
+    __global uint  * dst_qh,
+    __global half  * dst_d,
+    __global half  * dst_dm,
+    __global uchar * dst_s,
+    uint ne00,
+    uint ne01,
+    uchar mask_0F,
+    uchar mask_F0,
+    __global const uint * expert_ids
+) {
+    uint i00 = get_global_id(1);
+    uint i01 = get_global_id(0);
+    uint src_expert = get_global_id(2);
+    uint i02 = expert_ids[src_expert];
+
+    if (i01 >= ne01) {
+        return;
+    }
+
+    uint ne00_blk = ne00 / QK_K;
+    uint src_blk_offset = i00 + i01 * ne00_blk + src_expert * ne00_blk * ne01;
+    uint dst_blk_offset = i01 + i00 * ne01     + i02 * ne00_blk * ne01;
+
+    __global struct block_q5_K * b = src0 + src_blk_offset;
+
+    dst_d [dst_blk_offset] = b->d;
+    dst_dm[dst_blk_offset] = b->dm;
+
+    for (int k = 0; k < 8; k++) {
+        uchar b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        for (int bit = 0; bit < 8; bit++) {
+            b0 |= (uchar)(((b->qh[bit]      >> k) & 1) << bit);
+            b1 |= (uchar)(((b->qh[8  + bit] >> k) & 1) << bit);
+            b2 |= (uchar)(((b->qh[16 + bit] >> k) & 1) << bit);
+            b3 |= (uchar)(((b->qh[24 + bit] >> k) & 1) << bit);
+        }
+        uint packed = (uint)b0 | ((uint)b1 << 8) | ((uint)b2 << 16) | ((uint)b3 << 24);
+        dst_qh[i01 + (i00 * 8 + k) * ne01 + i02 * ne00_blk * 8 * ne01] = packed;
+    }
+
+    uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
+    for (int group = 0; group < 4; ++group) {
+        for (int word = 0; word < 4; ++word) {
+            __global const uchar * q = b->qs + group*32 + word*8;
+            dst_qs[base + (group*8 + word)*ne01] = trans4_pack_word(q, 0, mask_0F, mask_F0);
+            dst_qs[base + (group*8 + word + 4)*ne01] = trans4_pack_word(q, 1, mask_0F, mask_F0);
+        }
+    }
+
+    __global uchar * s_dst = dst_s + (i02 * ne01 + i01) * ne00_blk * K_SCALE_SIZE + i00 * K_SCALE_SIZE;
+    #pragma unroll
+    for (int i = 0; i < K_SCALE_SIZE; ++i) {
+        s_dst[i] = b->s[i];
+    }
+}
+
 kernel void kernel_restore_block_q5_k_trans4_ns(
     __global uint  * src_qs,
     __global uint  * src_qh,
@@ -1324,6 +1431,68 @@ kernel void kernel_convert_block_q6_k_trans4_ns(
     uint ne00_blk = ne00 / QK_K;
 
     uint src_blk_offset = i00 + i01 * ne00_blk + (i02 - get_global_offset(2)) * ne00_blk * ne01;
+    uint dst_blk_offset = i01 + i00 * ne01     + i02 * ne00_blk * ne01;
+
+    __global struct block_q6_K * b = src0 + src_blk_offset;
+
+    dst_d[dst_blk_offset] = b->d;
+
+    uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
+    for (int group = 0; group < 4; ++group) {
+        int low = (group / 2)*16 + (group % 2)*4;
+        for (int word = 0; word < 4; ++word) {
+            __global const uchar * q = b->ql + group*32 + word*8;
+            dst_ql[base + (low + word)*ne01] = trans4_pack_word(q, 0, mask_0F, mask_F0);
+            dst_ql[base + (low + word + 8)*ne01] = trans4_pack_word(q, 1, mask_0F, mask_F0);
+        }
+    }
+
+    uint qh_base = i02 * ne00_blk * ne01 * 16 + i00 * ne01 * 16 + i01;
+    // Each destination word has 16 two-bit fields. Keep one scalar
+    // accumulator live rather than a dynamically indexed private array.
+    for (int p = 0; p < 16; ++p) {
+        uint packed = 0;
+        const int start = (p / 8) * 32 + (p % 2) * 16;
+        const int shift = 2 * ((p / 2) % 4);
+        #pragma unroll
+        for (int z = 0; z < 16; ++z) {
+            packed |= ((uint)(b->qh[start+z] >> shift) & 3u) << (2*z);
+        }
+        dst_qh[qh_base + p * ne01] = packed;
+    }
+
+    __global char * s_dst = dst_s + (i02 * ne01 + i01) * ne00_blk * 16 + i00 * 16;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        s_dst[i] = b->scales[i];
+    }
+}
+
+// Compact input batch mapped to distinct destination expert IDs.
+kernel void kernel_convert_block_q6_k_trans4_ns_indexed(
+    __global struct block_q6_K * src0,
+    __global uint  * dst_ql,
+    __global uint  * dst_qh,
+    __global half  * dst_d,
+    __global char  * dst_s,
+    uint ne00,
+    uint ne01,
+    uchar mask_0F,
+    uchar mask_F0,
+    __global const uint * expert_ids
+) {
+    uint i00 = get_global_id(1);
+    uint i01 = get_global_id(0);
+    uint src_expert = get_global_id(2);
+    uint i02 = expert_ids[src_expert];
+
+    if (i01 >= ne01) {
+        return;
+    }
+
+    uint ne00_blk = ne00 / QK_K;
+
+    uint src_blk_offset = i00 + i01 * ne00_blk + src_expert * ne00_blk * ne01;
     uint dst_blk_offset = i01 + i00 * ne01     + i02 * ne00_blk * ne01;
 
     __global struct block_q6_K * b = src0 + src_blk_offset;
