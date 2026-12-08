@@ -10,19 +10,15 @@
 #define QK_K 256
 #define K_SCALE_SIZE 12
 
-inline void get_scale_min_k4(
-    int j,
-    global const uchar * q,
-    uchar * d,
-    uchar * m
-) {
-    if (j < 4) {
-        *d = q[j]   & 63;
-        *m = q[j+4] & 63;
-    } else {
-        *d = (q[j+4] & 0x0F) | ((q[j-4] & 0xC0) >> 2);
-        *m = ((q[j+4] >> 4) & 0x0F) | ((q[j]   & 0xC0) >> 2);
-    }
+// Return packed scale/min by value: avoid private uchar pointer stores
+// in the older Qualcomm compiler. All bit operations use uint.
+static inline uint get_scale_min_k4_packed(int j, global const uchar * q) {
+    const uint lo = (uint)q[j];
+    const uint hi = (uint)q[j+4];
+    if (j < 4) return (lo & 63u) | ((hi & 63u) << 8);
+    const uint sc = (hi & 15u) | (((uint)q[j-4] >> 6) << 4);
+    const uint mn = (hi >> 4) | ((lo >> 6) << 4);
+    return sc | (mn << 8);
 }
 
 #define dequantize_q5_k(qs5x16, qh5x16, a_f16, scale, m) \
@@ -236,8 +232,8 @@ kernel void kernel_gemm_moe_q5_k_f32_ns(
 
         // Load sub-block scale and min
         global const uchar * sc = src0_s + (expert_id * ne01 + row_idx) * scales_per_row + sb * K_SCALE_SIZE;
-        uchar sv, mn;
-        get_scale_min_k4(j, sc, &sv, &mn);
+        const uint sm = get_scale_min_k4_packed(j, sc);
+        const uint sv = sm & 63u, mn = (sm >> 8) & 63u;
 
         float scale = (float)d_val * (float)sv;
         float minv = -(float)dm_val * (float)mn;

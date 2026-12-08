@@ -1340,24 +1340,18 @@ kernel void kernel_convert_block_q6_k_trans4_ns(
         }
     }
 
-    uint qhv[16] = {0};
-
-    for (int n = 0; n < 2; ++n) {
-        for (int l = 0; l < 32; ++l) {
-            uchar h = b->qh[n*32 + l];
-            int u = l / 16;
-            int bit_pos = (l % 16) * 2;
-            qhv[(n*4 + 0)*2 + u] |= ((uint)((h >> 0) & 0x03)) << bit_pos;
-            qhv[(n*4 + 1)*2 + u] |= ((uint)((h >> 2) & 0x03)) << bit_pos;
-            qhv[(n*4 + 2)*2 + u] |= ((uint)((h >> 4) & 0x03)) << bit_pos;
-            qhv[(n*4 + 3)*2 + u] |= ((uint)((h >> 6) & 0x03)) << bit_pos;
-        }
-    }
-
     uint qh_base = i02 * ne00_blk * ne01 * 16 + i00 * ne01 * 16 + i01;
-
+    // Each destination word has 16 two-bit fields. Keep one scalar
+    // accumulator live rather than a dynamically indexed private array.
     for (int p = 0; p < 16; ++p) {
-        dst_qh[qh_base + p * ne01] = qhv[p];
+        uint packed = 0;
+        const int start = (p / 8) * 32 + (p % 2) * 16;
+        const int shift = 2 * ((p / 2) % 4);
+        #pragma unroll
+        for (int z = 0; z < 16; ++z) {
+            packed |= ((uint)(b->qh[start+z] >> shift) & 3u) << (2*z);
+        }
+        dst_qh[qh_base + p * ne01] = packed;
     }
 
     __global char * s_dst = dst_s + (i02 * ne01 + i01) * ne00_blk * 16 + i00 * 16;

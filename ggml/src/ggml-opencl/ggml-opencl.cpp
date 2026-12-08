@@ -7210,7 +7210,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         const std::string kernel_src = read_file("gemv_moe_q4_k_f32_ns.cl");
 #endif
         cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), CL_moe_compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X ? std::string("-cl-std=") + opencl_c_std : CL_moe_compile_opts);
 
         CL_CHECK((backend_ctx->kernel_gemv_moe_q4_k_f32_ns = clCreateKernel(prog, "kernel_gemv_moe_q4_k_f32_ns", &err), err));
         CL_CHECK((backend_ctx->kernel_gemv_moe_q4_k_f32_ns_wimg = clCreateKernel(prog, "kernel_gemv_moe_q4_k_f32_ns_wimg", &err), err));
@@ -7228,7 +7228,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         const std::string kernel_src = read_file("gemm_moe_q4_k_f32_ns.cl");
 #endif
         cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), CL_moe_compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X ? std::string("-cl-std=") + opencl_c_std : CL_moe_compile_opts);
 
         CL_CHECK((backend_ctx->kernel_gemm_moe_q4_k_f32_ns = clCreateKernel(prog, "kernel_gemm_moe_q4_k_f32_ns", &err), err));
         CL_CHECK(clReleaseProgram(prog));
@@ -7449,7 +7449,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         const std::string kernel_src = read_file("gemv_moe_q5_k_f32_ns.cl");
 #endif
         cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), CL_moe_compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X ? std::string("-cl-std=") + opencl_c_std : CL_moe_compile_opts);
 
         CL_CHECK((backend_ctx->kernel_gemv_moe_q5_k_f32_ns = clCreateKernel(prog, "kernel_gemv_moe_q5_k_f32_ns", &err), err));
         CL_CHECK(clReleaseProgram(prog));
@@ -7466,7 +7466,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         const std::string kernel_src = read_file("gemm_moe_q5_k_f32_ns.cl");
 #endif
         cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), CL_moe_compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X ? std::string("-cl-std=") + opencl_c_std : CL_moe_compile_opts);
 
         CL_CHECK((backend_ctx->kernel_gemm_moe_q5_k_f32_ns = clCreateKernel(prog, "kernel_gemm_moe_q5_k_f32_ns", &err), err));
         CL_CHECK(clReleaseProgram(prog));
@@ -18145,7 +18145,39 @@ static ggml_backend_dev_t ggml_backend_opencl_reg_device_get(ggml_backend_reg_t 
     GGML_UNUSED(index);
 }
 
+// Read a single already-uploaded SoA component for the isolated synthetic
+// expert probe. No restore kernel is used; caller compares original bytes.
+static bool ggml_backend_opencl_moe_probe_read(const ggml_tensor * t, int component, void * out, size_t size) {
+#ifdef GGML_OPENCL_SOA_Q
+    if (!t || !t->buffer || !t->extra || !out || !size ||
+        strcmp(t->name, "as.bmoe.s22.moe.diagnostic") != 0) return false;
+    auto * dev_ctx = (ggml_backend_opencl_device_context *) t->buffer->buft->device->context;
+    auto * ctx = dev_ctx->backend_ctx;
+    if (!getenv("BMOE_S22_MOE_DIAGNOSTIC") || !use_adreno_moe_kernels(ctx,t)) return false;
+    cl_mem parts[5] = {};
+    if (t->type == GGML_TYPE_Q4_K) {
+        auto * e = (ggml_tensor_extra_cl_q4_K *)t->extra;
+        parts[0]=e->q; parts[2]=e->d; parts[3]=e->dm; parts[4]=e->s;
+    } else if (t->type == GGML_TYPE_Q5_K) {
+        auto * e = (ggml_tensor_extra_cl_q5_K *)t->extra;
+        parts[0]=e->q; parts[1]=e->qh; parts[2]=e->d; parts[3]=e->dm; parts[4]=e->s;
+    } else if (t->type == GGML_TYPE_Q6_K) {
+        auto * e = (ggml_tensor_extra_cl_q6_K *)t->extra;
+        parts[0]=e->ql; parts[1]=e->qh; parts[2]=e->d; parts[4]=e->s;
+    } else return false;
+    if (component < 0 || component >= 5 || !parts[component]) return false;
+    size_t actual = 0;
+    if (clGetMemObjectInfo(parts[component],CL_MEM_SIZE,sizeof(actual),&actual,nullptr) != CL_SUCCESS || actual != size) return false;
+    return clEnqueueReadBuffer(ctx->queue,parts[component],CL_TRUE,0,size,out,0,nullptr,nullptr) == CL_SUCCESS;
+#else
+    GGML_UNUSED(t); GGML_UNUSED(component); GGML_UNUSED(out); GGML_UNUSED(size);
+    return false;
+#endif
+}
+
 static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t, const char * name) {
+    if (strcmp(name, "ggml_backend_opencl_moe_probe_read") == 0)
+        return (void *) ggml_backend_opencl_moe_probe_read;
     if (strcmp(name, "ggml_backend_opencl_stream_upload") == 0)
         return (void *) ggml_backend_opencl_stream_upload;
     if (strcmp(name, "ggml_backend_opencl_stream_upload_supports") == 0)
