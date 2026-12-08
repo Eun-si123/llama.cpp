@@ -998,6 +998,29 @@ kernel void kernel_restore_block_q5_1_trans4_ns(
     ((__global ushort8 *)(&(b->qs[0])))[0] = pre_block;
 }
 
+// Explicit byte assembly avoids private vector pointer aliasing in older
+// Adreno OpenCL compilers. The trans4 layout is unchanged (little endian).
+static inline uint trans4_pack_word(__global const uchar * q, int high,
+                                     uchar mask_0F, uchar mask_F0) {
+    uint word = 0;
+    for (int b = 0; b < 4; ++b) {
+        uchar x0 = q[2*b], x1 = q[2*b+1];
+        uint v = high ? ((x0 & mask_F0) >> 4) | (x1 & mask_F0)
+                      : (x0 & mask_0F) | ((x1 & mask_0F) << 4);
+        word |= v << (8*b);
+    }
+    return word;
+}
+
+static inline void trans4_restore_word(__global uchar * q, uint lo, uint hi,
+                                        uchar mask_0F, uchar mask_F0) {
+    for (int b = 0; b < 4; ++b) {
+        uint l = (lo >> (8*b)) & 255u, h = (hi >> (8*b)) & 255u;
+        q[2*b]   = (uchar)((l & mask_0F) | ((h & mask_0F) << 4));
+        q[2*b+1] = (uchar)(((l & mask_F0) >> 4) | (h & mask_F0));
+    }
+}
+
 kernel void kernel_convert_block_q4_k_trans4_ns(
     __global struct block_q4_K * src0,
     __global uint  * dst_q,
@@ -1026,26 +1049,13 @@ kernel void kernel_convert_block_q4_k_trans4_ns(
     dst_d [dst_blk_offset] = b->d;
     dst_dm[dst_blk_offset] = b->dm;
 
-    uint4 qv[8];
-    uchar * qv_bytes = (uchar *)qv;
-    for (int i = 0; i < QK_K / 64; ++i) {
-        for (int j = 0; j < 16; ++j) {
-            uchar x0 = b->q[i*32 + 2*j];
-            uchar x1 = b->q[i*32 + 2*j + 1];
-
-            qv_bytes[i*32 + j     ] = convert_uchar(x0 & mask_0F) | convert_uchar((x1 & mask_0F) << 4);
-            qv_bytes[i*32 + j + 16] = convert_uchar((x0 & mask_F0) >> 4) | convert_uchar(x1 & mask_F0);
-        }
-    }
-
     uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
-    #pragma unroll
-    for (int p = 0; p < 8; ++p) {
-        uint4 v = qv[p];
-        dst_q[base + (p * 4 + 0) * ne01] = v.x;
-        dst_q[base + (p * 4 + 1) * ne01] = v.y;
-        dst_q[base + (p * 4 + 2) * ne01] = v.z;
-        dst_q[base + (p * 4 + 3) * ne01] = v.w;
+    for (int group = 0; group < 4; ++group) {
+        for (int word = 0; word < 4; ++word) {
+            __global const uchar * q = b->q + group*32 + word*8;
+            dst_q[base + (group*8 + word)*ne01] = trans4_pack_word(q, 0, mask_0F, mask_F0);
+            dst_q[base + (group*8 + word + 4)*ne01] = trans4_pack_word(q, 1, mask_0F, mask_F0);
+        }
     }
 
     __global uchar * s_dst = dst_s + (i02 * ne01 + i01) * ne00_blk * K_SCALE_SIZE + i00 * K_SCALE_SIZE;
@@ -1091,23 +1101,14 @@ kernel void kernel_restore_block_q4_k_trans4_ns(
 
     uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
 
-    uint4 qv[8];
-    for (int p = 0; p < 8; ++p) {
-        qv[p].x = src_q[base + (p * 4 + 0) * ne01];
-        qv[p].y = src_q[base + (p * 4 + 1) * ne01];
-        qv[p].z = src_q[base + (p * 4 + 2) * ne01];
-        qv[p].w = src_q[base + (p * 4 + 3) * ne01];
-    }
-
-    uchar * qv_bytes = (uchar *)qv;
-    for (int i = 0; i < QK_K / 64; ++i) {
-        for (int j = 0; j < 16; ++j) {
-            uchar lo = qv_bytes[i*32 + j];
-            uchar hi = qv_bytes[i*32 + j + 16];
-            b->q[i*32 + 2*j]     = convert_uchar((lo & mask_0F) | ((hi & mask_0F) << 4));
-            b->q[i*32 + 2*j + 1] = convert_uchar(((lo & mask_F0) >> 4) | (hi & mask_F0));
+    for (int group = 0; group < 4; ++group) {
+        for (int word = 0; word < 4; ++word) {
+            trans4_restore_word(b->q + group*32 + word*8,
+                src_q[base + (group*8 + word)*ne01],
+                src_q[base + (group*8 + word + 4)*ne01], mask_0F, mask_F0);
         }
     }
+
 }
 
 //------------------------------------------------------------------------------
@@ -1223,26 +1224,13 @@ kernel void kernel_convert_block_q5_k_trans4_ns(
         dst_qh[i01 + (i00 * 8 + k) * ne01 + i02 * ne00_blk * 8 * ne01] = packed;
     }
 
-    uint4 qv[8];
-    uchar * qv_bytes = (uchar *)qv;
-    for (int i = 0; i < QK_K / 64; ++i) {
-        for (int j = 0; j < 16; ++j) {
-            uchar x0 = b->qs[i*32 + 2*j];
-            uchar x1 = b->qs[i*32 + 2*j + 1];
-
-            qv_bytes[i*32 + j     ] = convert_uchar(x0 & mask_0F) | convert_uchar((x1 & mask_0F) << 4);
-            qv_bytes[i*32 + j + 16] = convert_uchar((x0 & mask_F0) >> 4) | convert_uchar(x1 & mask_F0);
-        }
-    }
-
     uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
-    #pragma unroll
-    for (int p = 0; p < 8; ++p) {
-        uint4 v = qv[p];
-        dst_qs[base + (p * 4 + 0) * ne01] = v.x;
-        dst_qs[base + (p * 4 + 1) * ne01] = v.y;
-        dst_qs[base + (p * 4 + 2) * ne01] = v.z;
-        dst_qs[base + (p * 4 + 3) * ne01] = v.w;
+    for (int group = 0; group < 4; ++group) {
+        for (int word = 0; word < 4; ++word) {
+            __global const uchar * q = b->qs + group*32 + word*8;
+            dst_qs[base + (group*8 + word)*ne01] = trans4_pack_word(q, 0, mask_0F, mask_F0);
+            dst_qs[base + (group*8 + word + 4)*ne01] = trans4_pack_word(q, 1, mask_0F, mask_F0);
+        }
     }
 
     __global uchar * s_dst = dst_s + (i02 * ne01 + i01) * ne00_blk * K_SCALE_SIZE + i00 * K_SCALE_SIZE;
@@ -1304,23 +1292,14 @@ kernel void kernel_restore_block_q5_k_trans4_ns(
 
     uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
 
-    uint4 qv[8];
-    for (int p = 0; p < 8; ++p) {
-        qv[p].x = src_qs[base + (p * 4 + 0) * ne01];
-        qv[p].y = src_qs[base + (p * 4 + 1) * ne01];
-        qv[p].z = src_qs[base + (p * 4 + 2) * ne01];
-        qv[p].w = src_qs[base + (p * 4 + 3) * ne01];
-    }
-
-    uchar * qv_bytes = (uchar *)qv;
-    for (int i = 0; i < QK_K / 64; ++i) {
-        for (int j = 0; j < 16; ++j) {
-            uchar lo = qv_bytes[i*32 + j];
-            uchar hi = qv_bytes[i*32 + j + 16];
-            b->qs[i*32 + 2*j]     = convert_uchar((lo & mask_0F) | ((hi & mask_0F) << 4));
-            b->qs[i*32 + 2*j + 1] = convert_uchar(((lo & mask_F0) >> 4) | (hi & mask_F0));
+    for (int group = 0; group < 4; ++group) {
+        for (int word = 0; word < 4; ++word) {
+            trans4_restore_word(b->qs + group*32 + word*8,
+                src_qs[base + (group*8 + word)*ne01],
+                src_qs[base + (group*8 + word + 4)*ne01], mask_0F, mask_F0);
         }
     }
+
 }
 
 kernel void kernel_convert_block_q6_k_trans4_ns(
@@ -1351,30 +1330,14 @@ kernel void kernel_convert_block_q6_k_trans4_ns(
 
     dst_d[dst_blk_offset] = b->d;
 
-    uint4 qlv[8];
-    uchar * qlv_bytes = (uchar *)qlv;
-    for (int i = 0; i < 2; ++i) {
-        for (int j = 0; j < 16; ++j) {
-            uchar x0 = b->ql[i*64 + 2*j];
-            uchar x1 = b->ql[i*64 + 2*j + 1];
-            uchar x2 = b->ql[i*64 + 32 + 2*j];
-            uchar x3 = b->ql[i*64 + 32 + 2*j + 1];
-            qlv_bytes[i*64 + j     ] = convert_uchar(x0 & mask_0F) | convert_uchar((x1 & mask_0F) << 4);
-            qlv_bytes[i*64 + j + 16] = convert_uchar(x2 & mask_0F) | convert_uchar((x3 & mask_0F) << 4);
-            qlv_bytes[i*64 + j + 32] = convert_uchar((x0 & mask_F0) >> 4) | convert_uchar(x1 & mask_F0);
-            qlv_bytes[i*64 + j + 48] = convert_uchar((x2 & mask_F0) >> 4) | convert_uchar(x3 & mask_F0);
+    uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
+    for (int group = 0; group < 4; ++group) {
+        int low = (group / 2)*16 + (group % 2)*4;
+        for (int word = 0; word < 4; ++word) {
+            __global const uchar * q = b->ql + group*32 + word*8;
+            dst_ql[base + (low + word)*ne01] = trans4_pack_word(q, 0, mask_0F, mask_F0);
+            dst_ql[base + (low + word + 8)*ne01] = trans4_pack_word(q, 1, mask_0F, mask_F0);
         }
-    }
-
-    uint ql_base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
-
-    #pragma unroll
-    for (int p = 0; p < 8; ++p) {
-        uint4 v = qlv[p];
-        dst_ql[ql_base + (p * 4 + 0) * ne01] = v.x;
-        dst_ql[ql_base + (p * 4 + 1) * ne01] = v.y;
-        dst_ql[ql_base + (p * 4 + 2) * ne01] = v.z;
-        dst_ql[ql_base + (p * 4 + 3) * ne01] = v.w;
     }
 
     uint qhv[16] = {0};
@@ -1433,25 +1396,12 @@ kernel void kernel_restore_block_q6_k_trans4_ns(
     b->d = src_d[src_blk_offset];
 
     uint ql_base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
-    uint4 qlv[8];
-    for (int p = 0; p < 8; ++p) {
-        qlv[p].x = src_ql[ql_base + (p * 4 + 0) * ne01];
-        qlv[p].y = src_ql[ql_base + (p * 4 + 1) * ne01];
-        qlv[p].z = src_ql[ql_base + (p * 4 + 2) * ne01];
-        qlv[p].w = src_ql[ql_base + (p * 4 + 3) * ne01];
-    }
-
-    uchar * qlv_bytes = (uchar *)qlv;
-    for (int i = 0; i < 2; ++i) {
-        for (int j = 0; j < 16; ++j) {
-            uchar lo_02 = qlv_bytes[i*64 + j];
-            uchar lo_13 = qlv_bytes[i*64 + j + 16];
-            uchar hi_02 = qlv_bytes[i*64 + j + 32];
-            uchar hi_13 = qlv_bytes[i*64 + j + 48];
-            b->ql[i*64 + 2*j]          = convert_uchar((lo_02 & mask_0F) | ((hi_02 & mask_0F) << 4));
-            b->ql[i*64 + 2*j + 1]      = convert_uchar(((lo_02 & mask_F0) >> 4) | (hi_02 & mask_F0));
-            b->ql[i*64 + 32 + 2*j]     = convert_uchar((lo_13 & mask_0F) | ((hi_13 & mask_0F) << 4));
-            b->ql[i*64 + 32 + 2*j + 1] = convert_uchar(((lo_13 & mask_F0) >> 4) | (hi_13 & mask_F0));
+    for (int group = 0; group < 4; ++group) {
+        int low = (group / 2)*16 + (group % 2)*4;
+        for (int word = 0; word < 4; ++word) {
+            trans4_restore_word(b->ql + group*32 + word*8,
+                src_ql[ql_base + (low + word)*ne01],
+                src_ql[ql_base + (low + word + 8)*ne01], mask_0F, mask_F0);
         }
     }
 
