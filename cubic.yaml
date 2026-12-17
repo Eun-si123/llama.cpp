@@ -1,0 +1,21 @@
+version: 1
+reviews:
+  enabled: true
+  sensitivity: medium
+  check_drafts: false
+  architecture_diagrams: false
+  resolve_threads_when_addressed: false
+  merge_confidence_summary: false
+  auto_approve_behavior: disabled
+  auto_approve: disabled
+  ultrareview: disabled
+  auto_ultrareview: disabled
+  ignore:
+    head_branches:
+    - '**'
+pr_descriptions:
+  generate: false
+issues:
+  fix_with_cubic_buttons: false
+  pr_comment_fixes: false
+  auto_fix: 'off'
