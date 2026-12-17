@@ -1,0 +1,9 @@
+language: ko-KR
+reviews:
+  profile: assertive
+  poem: false
+  auto_approvals:
+    enabled: false
+  auto_review:
+    enabled: false
+    drafts: false
